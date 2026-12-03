@@ -13733,6 +13733,1339 @@ else
 	return {InitDeps = initDeps, InitAfterMain = initAfterMain, Main = main}
 end
 end,
+["RemoteLog"] = function()
+--[[
+	Remote Log App Module
+
+	Log RemoteEvent / RemoteFunction / UnreliableRemoteEvent calls (FireServer / InvokeServer)
+	- Xem args dang code Lua, copy code, chay lai (replay)
+	- Ignore / Block theo remote
+	- Gop (collapse) cac lan goi lap lai giong nhau
+]]
+-- Common Locals
+local Main,Lib,Apps,Settings -- Main Containers
+local Explorer, Properties, ScriptViewer, Notebook -- Major Apps
+local API,RMD,env,service,plr,create,createSimple -- Main Locals
+
+local function initDeps(data)
+	Main = data.Main
+	Lib = data.Lib
+	Apps = data.Apps
+	Settings = data.Settings
+
+	API = data.API
+	RMD = data.RMD
+	env = data.env
+	service = data.service
+	plr = data.plr
+	create = data.create
+	createSimple = data.createSimple
+end
+
+local function initAfterMain()
+	Explorer = Apps.Explorer
+	Properties = Apps.Properties
+	ScriptViewer = Apps.ScriptViewer
+	Notebook = Apps.Notebook
+end
+
+local function main()
+	local RemoteLog = {}
+	local window, listFrame, detailBox, statusLabel
+	local btnPause, btnExec, btnCollapse, btnReturn, btnBlock, filterBox
+	local filterText = ""
+	local flashUntil = 0
+	local gameFolder = "Game"
+
+	local MaxLogs = 300
+	local MaxPerFrame = 25
+	local MaxDisplayChars = 60000
+
+	local state = {
+		Enabled = true,
+		LogExecutorCalls = false,
+		Collapse = true,
+		CaptureReturn = false, -- InvokeServer return value (mot so executor khong ho tro yield trong hook)
+	}
+
+	local REMOTE_CLASSES = {RemoteEvent = "FireServer", UnreliableRemoteEvent = "FireServer", RemoteFunction = "InvokeServer"}
+	local METHODS = {FireServer = true, InvokeServer = true, fireServer = true, invokeServer = true}
+
+	local logs, pending = {}, {}
+	local ignored = setmetatable({}, {__mode = "k"})
+	local blocked = setmetatable({}, {__mode = "k"})
+	local selected
+	local nextId = 1
+	local hooked = false
+
+	local theme = Settings.Theme
+
+	------------------------------------------------------------------
+	-- Serializer
+	------------------------------------------------------------------
+	local KEYWORDS = {}
+	for w in ("and break do else elseif end false for function if in local nil not or repeat return then true until while continue"):gmatch("%a+") do KEYWORDS[w] = true end
+
+	local escMap = {["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t", ['"'] = '\\"', ["\\"] = "\\\\"}
+	local function quote(s)
+		local r = s:gsub("[%c\"\\]", function(c) return escMap[c] or string.format("\\%03d", c:byte()) end)
+		return '"' .. r .. '"'
+	end
+
+	local function isIdent(s)
+		return type(s) == "string" and s:match("^[%a_][%w_]*$") and not KEYWORDS[s]
+	end
+
+	local function num(n)
+		if n ~= n then return "0/0" end
+		if n == math.huge then return "math.huge" end
+		if n == -math.huge then return "-math.huge" end
+		if n % 1 == 0 and math.abs(n) < 1e15 then return string.format("%d", n) end
+		return string.format("%.14g", n)
+	end
+
+	local function getPath(inst)
+		local chain, cur = {}, inst
+		while cur do
+			if cur.ClassName == "DataModel" then break end
+			table.insert(chain, 1, cur)
+			cur = cur.Parent
+		end
+		if not cur then
+			return ("(function() for _, v in next, getnilinstances() do if v.Name == %s and v.ClassName == %s then return v end end end)()"):format(quote(inst.Name), quote(inst.ClassName))
+		end
+		if #chain == 0 then return "game" end
+		local out = ("game:GetService(%s)"):format(quote(chain[1].ClassName))
+		local start = 2
+		if chain[1].ClassName == "Players" and chain[2] and chain[2] == plr then
+			out = out .. ".LocalPlayer"
+			start = 3
+		end
+		for i = start, #chain do
+			local n = chain[i].Name
+			if isIdent(n) then out = out .. "." .. n else out = out .. "[" .. quote(n) .. "]" end
+		end
+		return out
+	end
+
+	local serialize
+	serialize = function(v, depth, seen)
+		local t = typeof(v)
+		if t == "string" then return quote(v)
+		elseif t == "number" then return num(v)
+		elseif t == "boolean" or t == "nil" then return tostring(v)
+		elseif t == "Instance" then return getPath(v)
+		elseif t == "Vector3" then return ("Vector3.new(%s, %s, %s)"):format(num(v.X), num(v.Y), num(v.Z))
+		elseif t == "Vector2" then return ("Vector2.new(%s, %s)"):format(num(v.X), num(v.Y))
+		elseif t == "CFrame" then
+			local c = {v:GetComponents()}
+			for i = 1, #c do c[i] = num(c[i]) end
+			return "CFrame.new(" .. table.concat(c, ", ") .. ")"
+		elseif t == "Color3" then return ("Color3.new(%s, %s, %s)"):format(num(v.R), num(v.G), num(v.B))
+		elseif t == "UDim2" then return ("UDim2.new(%s, %s, %s, %s)"):format(num(v.X.Scale), num(v.X.Offset), num(v.Y.Scale), num(v.Y.Offset))
+		elseif t == "UDim" then return ("UDim.new(%s, %s)"):format(num(v.Scale), num(v.Offset))
+		elseif t == "BrickColor" then return ("BrickColor.new(%s)"):format(quote(v.Name))
+		elseif t == "EnumItem" then return tostring(v)
+		elseif t == "Enum" then return "Enum." .. tostring(v)
+		elseif t == "NumberRange" then return ("NumberRange.new(%s, %s)"):format(num(v.Min), num(v.Max))
+		elseif t == "Rect" then return ("Rect.new(%s, %s, %s, %s)"):format(num(v.Min.X), num(v.Min.Y), num(v.Max.X), num(v.Max.Y))
+		elseif t == "Ray" then return ("Ray.new(%s, %s)"):format(serialize(v.Origin, depth, seen), serialize(v.Direction, depth, seen))
+		elseif t == "table" then
+			if seen[v] then return "nil --[[ cyclic table ]]" end
+			if depth > 8 then return "{} --[[ too deep ]]" end
+			seen[v] = true
+			local pad = string.rep("\t", depth + 1)
+			local parts, count = {}, 0
+			local arrayLen = #v
+			for i = 1, arrayLen do
+				count += 1
+				if count > 200 then break end
+				parts[#parts + 1] = pad .. serialize(v[i], depth + 1, seen) .. ","
+			end
+			if count <= 200 then
+				for k, val in next, v do
+					if not (type(k) == "number" and k >= 1 and k <= arrayLen and k % 1 == 0) then
+						count += 1
+						if count > 200 then break end
+						local ks = isIdent(k) and k or ("[" .. serialize(k, depth + 1, seen) .. "]")
+						parts[#parts + 1] = pad .. ks .. " = " .. serialize(val, depth + 1, seen) .. ","
+					end
+				end
+			end
+			if count > 200 then parts[#parts + 1] = pad .. "-- ... (con nua, bi cat bot)" end
+			seen[v] = nil
+			if #parts == 0 then return "{}" end
+			return "{\n" .. table.concat(parts, "\n") .. "\n" .. string.rep("\t", depth) .. "}"
+		elseif t == "function" then
+			local name = "?"
+			if debug and debug.info then
+				local ok, n = pcall(debug.info, v, "n")
+				if ok and n and n ~= "" then name = n end
+			end
+			return ("function() end --[[ function: %s ]]"):format(name)
+		end
+		return ("nil --[[ %s: %s ]]"):format(t, tostring(v))
+	end
+
+	local function safeSerialize(v)
+		local ok, res = pcall(serialize, v, 0, {})
+		if ok then return res end
+		return "nil --[[ serialize error ]]"
+	end
+
+	local function buildCode(e)
+		local lines = {}
+		lines[#lines + 1] = ("-- Remote Log #%d | %s | %s"):format(e.Id, e.TimeStr, e.Method)
+		if e.CallerPath then lines[#lines + 1] = "-- Calling script: " .. e.CallerPath end
+		if e.Count > 1 then lines[#lines + 1] = ("-- Called %d times (showing latest args)"):format(e.Count) end
+		lines[#lines + 1] = ""
+		local n = e.Args.n
+		local remotePath = safeSerialize(e.Remote)
+		if n > 0 then
+			lines[#lines + 1] = "local args = {"
+			for i = 1, n do
+				local body = safeSerialize(e.Args[i]):gsub("\n", "\n\t")
+				lines[#lines + 1] = ("\t[%d] = %s,"):format(i, body)
+			end
+			lines[#lines + 1] = "}"
+			lines[#lines + 1] = ""
+		end
+		local call = n > 0 and ("%s:%s(table.unpack(args, 1, %d))"):format(remotePath, e.Method, n) or ("%s:%s()"):format(remotePath, e.Method)
+		if e.Method == "InvokeServer" then call = "local result = " .. call end
+		lines[#lines + 1] = call
+		if e.Method == "InvokeServer" and e.Ret then
+			lines[#lines + 1] = ""
+			local r = {}
+			for i = 1, e.Ret.n do r[#r + 1] = safeSerialize(e.Ret[i]) end
+			lines[#lines + 1] = "--[==[ Returned (" .. e.Ret.n .. "):\n" .. table.concat(r, ",\n") .. "\n]==]"
+		end
+		return table.concat(lines, "\n")
+	end
+
+	------------------------------------------------------------------
+	-- UI helpers
+	------------------------------------------------------------------
+	local function mkButton(parent, text, width)
+		local b = Instance.new("TextButton")
+		b.BackgroundColor3 = theme.Button
+		b.BorderSizePixel = 0
+		b.Size = UDim2.new(0, width, 1, 0)
+		b.Text = text
+		b.TextColor3 = theme.Text
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 14
+		b.AutoButtonColor = true
+		b.Parent = parent
+		return b
+	end
+
+	local function mkRow(parent, y)
+		local f = Instance.new("Frame")
+		f.BackgroundColor3 = theme.Main2
+		f.BorderSizePixel = 0
+		f.Position = UDim2.new(0, 0, 0, y)
+		f.Size = UDim2.new(1, 0, 0, 22)
+		f.Parent = parent
+		local l = Instance.new("UIListLayout")
+		l.FillDirection = Enum.FillDirection.Horizontal
+		l.Padding = UDim.new(0, 2)
+		l.SortOrder = Enum.SortOrder.LayoutOrder
+		l.Parent = f
+		local p = Instance.new("UIPadding")
+		p.PaddingTop = UDim.new(0, 1)
+		p.PaddingBottom = UDim.new(0, 1)
+		p.PaddingLeft = UDim.new(0, 2)
+		p.Parent = f
+		return f
+	end
+
+	local function updateStatus()
+		if not statusLabel or os.clock() < flashUntil then return end
+		local ni, nb = 0, 0
+		for _ in next, ignored do ni += 1 end
+		for _ in next, blocked do nb += 1 end
+		statusLabel.Text = ("  %s | %d logs | ignored %d | blocked %d%s"):format(
+			state.Enabled and "Recording" or "Paused", #logs, ni, nb, hooked and "" or " | HOOK UNAVAILABLE")
+	end
+
+	local function flash(msg)
+		if not statusLabel then return end
+		statusLabel.Text = "  " .. msg
+		flashUntil = os.clock() + 4
+		task.delay(4.1, updateStatus)
+	end
+
+	local function cleanGameName(name)
+		local orig = tostring(name or "Game")
+		local n = orig
+		for _ = 1, 3 do n = n:gsub("^%s*%b[]%s*", "") end
+		for _ = 1, 3 do n = n:gsub("^%s*%b()%s*", "") end
+		n = n:gsub("[\240-\247][\128-\191]*", "")
+		n = n:gsub("[%c\\/:*?\"<>|]", "_")
+		n = n:gsub("%s+", " ")
+		n = n:gsub("^%s+", "")
+		n = n:gsub("[%s%.]+$", "")
+		if n == "" then n = "Game" end
+		return n:sub(1, 80)
+	end
+
+	-- Filter: tim theo ten remote, method, script goi, noi dung args. Bat dau bang "-" de AN cac log khop.
+	local function haystack(e)
+		if e.HayArgs ~= e.Args then
+			local ok, name = pcall(function() return e.Remote.Name end)
+			local parts = {ok and name or "?", e.Method, e.CallerPath or ""}
+			for i = 1, e.Args.n do parts[#parts + 1] = safeSerialize(e.Args[i]) end
+			e.Hay = table.concat(parts, " "):lower()
+			e.HayArgs = e.Args
+		end
+		return e.Hay
+	end
+
+	local function entryMatches(e)
+		if filterText == "" then return true end
+		local q, neg = filterText, false
+		if q:sub(1, 1) == "-" and #q > 1 then neg = true q = q:sub(2) end
+		local found = haystack(e):find(q, 1, true) ~= nil
+		if neg then return not found end
+		return found
+	end
+
+	local function exportLogs()
+		if not env.writefile or not env.makefolder then flash("Executor khong ho tro writefile/makefolder") return end
+		local list = {}
+		for _, e in ipairs(logs) do
+			if entryMatches(e) then list[#list + 1] = e end
+		end
+		if #list == 0 then flash("Khong co log de xuat") return end
+		local root = "RemoteLogs"
+		local dir = root .. "/" .. gameFolder
+		for _, d in ipairs({root, dir}) do
+			if not (env.isfolder and env.isfolder(d)) then pcall(env.makefolder, d) end
+		end
+		local parts = {
+			("-- Dex++ Remote Log | %s | PlaceId %s | %s | %d entries%s"):format(
+				gameFolder, tostring(game.PlaceId), os.date("%Y-%m-%d %H:%M:%S"), #list,
+				filterText ~= "" and (" | filter: " .. filterText) or ""),
+			"",
+		}
+		for _, e in ipairs(list) do
+			parts[#parts + 1] = "do\n" .. buildCode(e) .. "\nend\n"
+		end
+		local file = ("%s/RemoteLog_%s.lua"):format(dir, os.date("%Y-%m-%d_%H-%M-%S"))
+		local ok, err = pcall(env.writefile, file, table.concat(parts, "\n"))
+		flash(ok and ("Da luu " .. #list .. " log -> " .. file) or ("Loi ghi file: " .. tostring(err)))
+	end
+
+	local function refreshDetail()
+		if not detailBox then return end
+		if not selected then detailBox.Text = "-- Chon mot log ben trai de xem code" return end
+		local code = buildCode(selected)
+		if #code > MaxDisplayChars then
+			code = code:sub(1, MaxDisplayChars) .. "\n-- ... (cat bot, dung Copy Code de lay day du)"
+		end
+		detailBox.Text = code
+	end
+
+	local function rowText(e)
+		local tag = e.Method == "InvokeServer" and "[I]" or "[F]"
+		local ok, name = pcall(function() return e.Remote.Name end)
+		return ("[%s] %s %s%s"):format(e.TimeStr, tag, ok and name or "?", e.Count > 1 and ("  x" .. e.Count) or "")
+	end
+
+	local function selectEntry(e)
+		if selected and selected.Row then selected.Row.BackgroundColor3 = theme.Main2 end
+		selected = e
+		if e and e.Row then e.Row.BackgroundColor3 = theme.ListSelection end
+		if btnBlock then btnBlock.Text = (e and blocked[e.Remote]) and "Unblock" or "Block" end
+		refreshDetail()
+	end
+
+	local function removeEntry(idx)
+		local e = table.remove(logs, idx)
+		if e then
+			if e.Row then e.Row:Destroy() end
+			if selected == e then selected = nil refreshDetail() end
+		end
+	end
+
+	local function makeRow(e)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 18)
+		b.BackgroundColor3 = theme.Main2
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 14
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.TextColor3 = e.Method == "InvokeServer" and Color3.fromRGB(255, 205, 150) or Color3.fromRGB(180, 215, 255)
+		b.AutoButtonColor = false
+		b.ClipsDescendants = true
+		b.LayoutOrder = e.Id
+		b.Text = rowText(e)
+		b.Parent = listFrame
+		b.MouseButton1Click:Connect(function() selectEntry(e) end)
+		e.Row = b
+		b.Visible = entryMatches(e)
+	end
+
+	local function signature(remote, method, args)
+		local parts = {tostring(remote), method}
+		for i = 1, args.n do
+			local ok, s = pcall(tostring, args[i])
+			parts[#parts + 1] = typeof(args[i]) .. ":" .. (ok and s or "?")
+		end
+		return table.concat(parts, "|")
+	end
+
+	local function processEntry(e)
+		if ignored[e.Remote] then return end
+		e.TimeStr = os.date("%H:%M:%S")
+		e.Count = 1
+		if e.Caller then
+			local ok, p = pcall(function() return e.Caller:GetFullName() end)
+			e.CallerPath = ok and p or nil
+		end
+		e.Sig = state.Collapse and signature(e.Remote, e.Method, e.Args) or nil
+
+		local last = logs[#logs]
+		if state.Collapse and last and last.Sig == e.Sig and last.Remote == e.Remote and last.Method == e.Method then
+			last.Count += 1
+			last.Args = e.Args
+			last.Ret = e.Ret
+			last.TimeStr = e.TimeStr
+			last.Caller = e.Caller
+			last.CallerPath = e.CallerPath
+			if last.Row then
+				last.Row.Text = rowText(last)
+				last.Row.Visible = entryMatches(last)
+			end
+			if selected == last then refreshDetail() end
+			return
+		end
+
+		e.Id = nextId
+		nextId += 1
+		logs[#logs + 1] = e
+		if listFrame then
+			local atBottom = listFrame.CanvasPosition.Y + listFrame.AbsoluteWindowSize.Y >= listFrame.AbsoluteCanvasSize.Y - 30
+			makeRow(e)
+			if atBottom then
+				listFrame.CanvasPosition = Vector2.new(0, 1e7)
+			end
+		end
+		while #logs > MaxLogs do removeEntry(1) end
+	end
+
+	------------------------------------------------------------------
+	-- Hook
+	------------------------------------------------------------------
+	local function installHook()
+		if hooked then return true end
+		if not (hookmetamethod and getnamecallmethod and newcclosure) then return false end
+
+		local target = oldgame or game
+		local old
+		old = hookmetamethod(target, "__namecall", newcclosure(function(self, ...)
+			local method = getnamecallmethod()
+			if METHODS[method] and typeof(self) == "Instance" and REMOTE_CLASSES[self.ClassName] then
+				if blocked[self] then return end
+				if state.Enabled and not ignored[self] and (state.LogExecutorCalls or not (checkcaller and checkcaller())) then
+					local entry = {Remote = self, Method = method, Args = table.pack(...)}
+					if getcallingscript then
+						local ok, sc = pcall(getcallingscript)
+						if ok then entry.Caller = sc end
+					end
+					if #pending < 2000 then pending[#pending + 1] = entry end
+					if state.CaptureReturn and (method == "InvokeServer" or method == "invokeServer") then
+						if setnamecallmethod then setnamecallmethod(method) end
+						local ret = table.pack(old(self, ...))
+						entry.Ret = ret
+						return table.unpack(ret, 1, ret.n)
+					end
+				end
+				if setnamecallmethod then setnamecallmethod(method) end
+			end
+			return old(self, ...)
+		end))
+		hooked = true
+		return true
+	end
+
+	------------------------------------------------------------------
+	-- Init
+	------------------------------------------------------------------
+	RemoteLog.Init = function()
+		window = Lib.Window.new()
+		window:SetTitle("Remote Log")
+		window:Resize(620, 400)
+		RemoteLog.Window = window
+
+		local content = window.GuiElems.Content
+
+		-- Toolbar 1
+		local row1 = mkRow(content, 0)
+		btnPause = mkButton(row1, "Pause", 60)
+		local btnClear = mkButton(row1, "Clear", 50)
+		local btnCopy = mkButton(row1, "Copy Code", 75)
+		local btnPath = mkButton(row1, "Copy Path", 75)
+		local btnRun = mkButton(row1, "Replay", 55)
+		local btnScript = mkButton(row1, "Script", 55)
+		local btnIgnore = mkButton(row1, "Ignore", 55)
+		btnBlock = mkButton(row1, "Block", 55)
+
+		-- Toolbar 2
+		local row2 = mkRow(content, 22)
+		btnExec = mkButton(row2, "Exec calls: OFF", 105)
+		btnCollapse = mkButton(row2, "Collapse: ON", 95)
+		btnReturn = mkButton(row2, "Capture return: OFF", 135)
+		local btnUnIgnore = mkButton(row2, "Unignore all", 85)
+		local btnUnBlock = mkButton(row2, "Unblock all", 80)
+		local btnExport = mkButton(row2, "Export", 60)
+
+		-- Filter
+		filterBox = Instance.new("TextBox")
+		filterBox.BackgroundColor3 = theme.TextBox
+		filterBox.BorderSizePixel = 0
+		filterBox.Position = UDim2.new(0, 2, 0, 45)
+		filterBox.Size = UDim2.new(1, -4, 0, 20)
+		filterBox.Text = ""
+		filterBox.PlaceholderText = "Loc: ten remote / args / script goi  (them \"-\" o dau de an cac log khop)"
+		filterBox.PlaceholderColor3 = theme.PlaceholderText
+		filterBox.ClearTextOnFocus = false
+		filterBox.Font = Enum.Font.SourceSans
+		filterBox.TextSize = 14
+		filterBox.TextColor3 = theme.Text
+		filterBox.TextXAlignment = Enum.TextXAlignment.Left
+		filterBox.Parent = content
+		local fp = Instance.new("UIPadding")
+		fp.PaddingLeft = UDim.new(0, 4)
+		fp.Parent = filterBox
+
+		-- List
+		listFrame = Instance.new("ScrollingFrame")
+		listFrame.BackgroundColor3 = theme.Main2
+		listFrame.BorderSizePixel = 0
+		listFrame.Position = UDim2.new(0, 0, 0, 67)
+		listFrame.Size = UDim2.new(0.38, 0, 1, -85)
+		listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+		listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		listFrame.ScrollBarThickness = 8
+		listFrame.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 90)
+		listFrame.Parent = content
+		local layout = Instance.new("UIListLayout")
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = listFrame
+
+		-- Detail
+		local detailHolder = Instance.new("ScrollingFrame")
+		detailHolder.BackgroundColor3 = theme.Syntax.Background
+		detailHolder.BorderSizePixel = 0
+		detailHolder.Position = UDim2.new(0.38, 2, 0, 67)
+		detailHolder.Size = UDim2.new(0.62, -2, 1, -85)
+		detailHolder.CanvasSize = UDim2.new(0, 0, 0, 0)
+		detailHolder.AutomaticCanvasSize = Enum.AutomaticSize.XY
+		detailHolder.ScrollingDirection = Enum.ScrollingDirection.XY
+		detailHolder.ScrollBarThickness = 8
+		detailHolder.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 90)
+		detailHolder.Parent = content
+
+		detailBox = Instance.new("TextBox")
+		detailBox.BackgroundTransparency = 1
+		detailBox.BorderSizePixel = 0
+		detailBox.Size = UDim2.new(0, 0, 0, 0)
+		detailBox.AutomaticSize = Enum.AutomaticSize.XY
+		detailBox.MultiLine = true
+		detailBox.TextEditable = false
+		detailBox.ClearTextOnFocus = false
+		detailBox.TextWrapped = false
+		detailBox.TextXAlignment = Enum.TextXAlignment.Left
+		detailBox.TextYAlignment = Enum.TextYAlignment.Top
+		detailBox.Font = Enum.Font.Code
+		detailBox.TextSize = 14
+		detailBox.TextColor3 = theme.Syntax.Text
+		detailBox.Text = ""
+		detailBox.Parent = detailHolder
+		local dp = Instance.new("UIPadding")
+		dp.PaddingLeft = UDim.new(0, 4)
+		dp.PaddingTop = UDim.new(0, 2)
+		dp.Parent = detailBox
+
+		-- Status
+		statusLabel = Instance.new("TextLabel")
+		statusLabel.BackgroundColor3 = theme.Main1
+		statusLabel.BorderSizePixel = 0
+		statusLabel.Position = UDim2.new(0, 0, 1, -18)
+		statusLabel.Size = UDim2.new(1, 0, 0, 18)
+		statusLabel.Font = Enum.Font.SourceSans
+		statusLabel.TextSize = 14
+		statusLabel.TextColor3 = theme.Text
+		statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+		statusLabel.Parent = content
+
+		-- Install hook
+		local okHook = installHook()
+		if not okHook then
+			window:SetTitle("Remote Log (executor khong ho tro hookmetamethod)")
+		end
+
+		-- Drain queue
+		service.RunService.Heartbeat:Connect(function()
+			if #pending == 0 then return end
+			local n = math.min(#pending, MaxPerFrame)
+			for _ = 1, n do
+				local e = table.remove(pending, 1)
+				local ok, err = pcall(processEntry, e)
+				if not ok then warn("[RemoteLog] " .. tostring(err)) end
+			end
+			updateStatus()
+		end)
+
+		-- Buttons
+		local function refreshToggles()
+			btnPause.Text = state.Enabled and "Pause" or "Resume"
+			btnExec.Text = "Exec calls: " .. (state.LogExecutorCalls and "ON" or "OFF")
+			btnCollapse.Text = "Collapse: " .. (state.Collapse and "ON" or "OFF")
+			btnReturn.Text = "Capture return: " .. (state.CaptureReturn and "ON" or "OFF")
+			updateStatus()
+		end
+
+		btnPause.MouseButton1Click:Connect(function() state.Enabled = not state.Enabled refreshToggles() end)
+		btnExec.MouseButton1Click:Connect(function() state.LogExecutorCalls = not state.LogExecutorCalls refreshToggles() end)
+		btnCollapse.MouseButton1Click:Connect(function() state.Collapse = not state.Collapse refreshToggles() end)
+		btnReturn.MouseButton1Click:Connect(function() state.CaptureReturn = not state.CaptureReturn refreshToggles() end)
+
+		btnClear.MouseButton1Click:Connect(function()
+			table.clear(pending)
+			for i = #logs, 1, -1 do removeEntry(i) end
+			selected = nil
+			refreshDetail()
+			updateStatus()
+		end)
+
+		btnCopy.MouseButton1Click:Connect(function()
+			if selected and env.setclipboard then env.setclipboard(buildCode(selected)) end
+		end)
+
+		btnPath.MouseButton1Click:Connect(function()
+			if selected and env.setclipboard then env.setclipboard(safeSerialize(selected.Remote)) end
+		end)
+
+		btnRun.MouseButton1Click:Connect(function()
+			if not selected then return end
+			local e = selected
+			task.spawn(function()
+				local ok, err = pcall(function()
+					if e.Method == "InvokeServer" or e.Method == "invokeServer" then
+						e.Remote:InvokeServer(table.unpack(e.Args, 1, e.Args.n))
+					else
+						e.Remote:FireServer(table.unpack(e.Args, 1, e.Args.n))
+					end
+				end)
+				if not ok then warn("[RemoteLog] Replay loi: " .. tostring(err)) end
+			end)
+		end)
+
+		btnScript.MouseButton1Click:Connect(function()
+			if selected and selected.Caller and ScriptViewer then
+				pcall(ScriptViewer.ViewScript, selected.Caller)
+			end
+		end)
+
+		btnIgnore.MouseButton1Click:Connect(function()
+			if not selected then return end
+			local r = selected.Remote
+			ignored[r] = true
+			for i = #logs, 1, -1 do
+				if logs[i].Remote == r then removeEntry(i) end
+			end
+			updateStatus()
+		end)
+
+		btnBlock.MouseButton1Click:Connect(function()
+			if not selected then return end
+			local r = selected.Remote
+			blocked[r] = not blocked[r] or nil
+			btnBlock.Text = blocked[r] and "Unblock" or "Block"
+			updateStatus()
+		end)
+
+		btnExport.MouseButton1Click:Connect(exportLogs)
+
+		filterBox:GetPropertyChangedSignal("Text"):Connect(function()
+			filterText = filterBox.Text:lower()
+			for _, e in ipairs(logs) do
+				if e.Row then e.Row.Visible = entryMatches(e) end
+			end
+		end)
+
+		-- Ten game that cho thu muc RemoteLogs/<game>
+		gameFolder = cleanGameName(game.Name)
+		task.spawn(function()
+			local ok, info = pcall(function() return service.MarketplaceService:GetProductInfo(game.PlaceId) end)
+			if ok and info and info.Name then gameFolder = cleanGameName(info.Name) end
+		end)
+
+		btnUnIgnore.MouseButton1Click:Connect(function() table.clear(ignored) updateStatus() end)
+		btnUnBlock.MouseButton1Click:Connect(function() table.clear(blocked) updateStatus() end)
+
+		refreshDetail()
+		refreshToggles()
+	end
+
+	return RemoteLog
+end
+
+-- TODO: Remove when open source
+if gethsfuncs then
+	_G.moduleData = {InitDeps = initDeps, InitAfterMain = initAfterMain, Main = main}
+else
+	return {InitDeps = initDeps, InitAfterMain = initAfterMain, Main = main}
+end
+end,
+["ScriptReader"] = function()
+--[[
+	Script Reader App Module
+
+	Quet toan bo LocalScript / ModuleScript cua game, tu decompile va luu ra file
+	theo cay thu muc giong game:  <Root>/<Ten game>/<Service>/<...>/<Script>.lua
+	- Click 1 script trong danh sach de doc trong Notepad (ScriptViewer)
+	- Tuy chon tu decompile script moi xuat hien (DescendantAdded)
+]]
+-- Common Locals
+local Main,Lib,Apps,Settings -- Main Containers
+local Explorer, Properties, ScriptViewer, Notebook -- Major Apps
+local API,RMD,env,service,plr,create,createSimple -- Main Locals
+
+local function initDeps(data)
+	Main = data.Main
+	Lib = data.Lib
+	Apps = data.Apps
+	Settings = data.Settings
+
+	API = data.API
+	RMD = data.RMD
+	env = data.env
+	service = data.service
+	plr = data.plr
+	create = data.create
+	createSimple = data.createSimple
+end
+
+local function initAfterMain()
+	Explorer = Apps.Explorer
+	Properties = Apps.Properties
+	ScriptViewer = Apps.ScriptViewer
+	Notebook = Apps.Notebook
+end
+
+local function main()
+	local ScriptReader = {}
+	local window, listFrame, statusLabel, progressFill
+	local rootBox, gameBox, ignoreBox, timeoutBox, threadsBox, filterBox
+
+	local theme = Settings.Theme
+	local SCRIPT_CLASSES = {LocalScript = true, ModuleScript = true, Script = true}
+
+	local opt = {Nil = true, Loaded = true, Overwrite = true, SkipSame = true, Auto = false}
+	local items, rows = {}, {}
+	local running, stopFlag = false, false
+	local usedPaths = {}
+	local madeDirs = {}
+	local autoConn
+	local gameNameEdited = false
+
+	------------------------------------------------------------------
+	-- Helpers
+	------------------------------------------------------------------
+	local function sanitize(s, maxLen)
+		s = tostring(s)
+		s = s:gsub("[\240-\247][\128-\191]*", "") -- emoji
+		s = s:gsub("[%c\\/:*?\"<>|]", "_")
+		s = s:gsub("^%s+", "")
+		s = s:gsub("[%s%.]+$", "")
+		if s == "" then s = "_" end
+		return s:sub(1, maxLen or 60)
+	end
+
+	local function cleanGameName(name)
+		local orig = tostring(name or "Game")
+		local n = orig
+		for _ = 1, 3 do n = n:gsub("^%s*%b[]%s*", "") end -- bo tag kieu [UPDATE 24]
+		for _ = 1, 3 do n = n:gsub("^%s*%b()%s*", "") end
+		n = n:gsub("%s+", " ")
+		n = sanitize(n, 80)
+		if n == "_" then n = sanitize(orig, 80) end
+		return n
+	end
+
+	local function getParts(obj)
+		local parts, cur = {}, obj.Parent
+		while cur and cur.ClassName ~= "DataModel" do
+			table.insert(parts, 1, cur.Name)
+			cur = cur.Parent
+		end
+		if not cur then table.insert(parts, 1, "NilInstances") end
+		return parts
+	end
+
+	local function isViable(obj)
+		if env.isViableDecompileScript then
+			local ok, res = pcall(env.isViableDecompileScript, obj)
+			return ok and res
+		end
+		return obj.ClassName ~= "Script"
+	end
+
+	local function ensureFolder(path)
+		local cur = ""
+		for seg in path:gmatch("[^/]+") do
+			cur = (cur == "") and seg or (cur .. "/" .. seg)
+			if not madeDirs[cur] then
+				if not (env.isfolder and env.isfolder(cur)) then pcall(env.makefolder, cur) end
+				madeDirs[cur] = true
+			end
+		end
+	end
+
+	local function baseFolder()
+		local root = rootBox.Text:gsub("\\", "/"):gsub("^/+", ""):gsub("/+$", "")
+		local g = sanitize(gameBox.Text, 80)
+		if root == "" then return g end
+		return root .. "/" .. g
+	end
+
+	local function buildFilePath(obj)
+		local parts = getParts(obj)
+		for i = 1, #parts do parts[i] = sanitize(parts[i], 60) end
+		local dir = baseFolder()
+		if #parts > 0 then dir = dir .. "/" .. table.concat(parts, "/") end
+		local base = sanitize(obj.Name, 60)
+		local path = dir .. "/" .. base .. ".lua"
+		local key = path:lower()
+		local n = 1
+		while usedPaths[key] do
+			n += 1
+			path = dir .. "/" .. base .. "_" .. n .. ".lua"
+			key = path:lower()
+		end
+		usedPaths[key] = true
+		return path, dir, table.concat(parts, "/") .. "/" .. obj.Name
+	end
+
+	local function setStatus(text, frac)
+		if statusLabel then statusLabel.Text = " " .. text end
+		if progressFill and frac then progressFill.Size = UDim2.new(math.clamp(frac, 0, 1), 0, 1, 0) end
+	end
+
+	local function setRow(item, tag, color)
+		item.State = tag
+		if item.Row then
+			item.Row.Text = ("%s %s"):format(tag, item.Display)
+			if color then item.Row.TextColor3 = color end
+		end
+	end
+
+	local GREEN, RED, YELLOW, WHITE = Color3.fromRGB(150, 230, 150), Color3.fromRGB(255, 130, 130), Color3.fromRGB(255, 220, 120), Color3.new(1, 1, 1)
+	local CYAN, LIME = Color3.fromRGB(140, 195, 255), Color3.fromRGB(200, 245, 110)
+
+	local function decompileWithTimeout(obj, timeout)
+		local done, ok, res = false, false, nil
+		local th = task.spawn(function()
+			ok, res = pcall(env.decompile, obj)
+			done = true
+		end)
+		local t0 = os.clock()
+		while not done and os.clock() - t0 < timeout do task.wait(0.05) end
+		if not done then
+			pcall(task.cancel, th)
+			return false, "timeout"
+		end
+		return ok, res
+	end
+
+	local function makeItem(obj)
+		local path, dir, display = buildFilePath(obj)
+		return {Obj = obj, File = path, Dir = dir, Display = display, Class = obj.ClassName, State = "[ ]"}
+	end
+
+	local function addRow(item)
+		local b = Instance.new("TextButton")
+		b.Size = UDim2.new(1, 0, 0, 18)
+		b.BackgroundColor3 = theme.Main2
+		b.BorderSizePixel = 0
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 14
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.TextColor3 = WHITE
+		b.AutoButtonColor = true
+		b.ClipsDescendants = true
+		b.Text = ("%s %s"):format(item.State, item.Display)
+		b.LayoutOrder = #rows + 1
+		b.Parent = listFrame
+		b.MouseButton1Click:Connect(function()
+			if ScriptViewer then pcall(ScriptViewer.ViewScript, item.Obj) end
+		end)
+		item.Row = b
+		rows[#rows + 1] = b
+	end
+
+	local function clearList()
+		for _, r in ipairs(rows) do r:Destroy() end
+		table.clear(rows)
+		table.clear(items)
+	end
+
+	------------------------------------------------------------------
+	-- Hash + manifest (bo qua script khong doi)
+	------------------------------------------------------------------
+	local manifest, manifestPath, manifestDirty, savePending = nil, nil, false, false
+
+	local function scriptHash(obj)
+		if getscripthash then
+			local ok, h = pcall(getscripthash, obj)
+			if ok and h then return tostring(h) end
+		end
+		if env.getscriptbytecode then
+			local ok, bc = pcall(env.getscriptbytecode, obj)
+			if ok and type(bc) == "string" and #bc > 0 then
+				-- FNV-1a 32-bit (nhan tach nho de khong mat do chinh xac)
+				local h = 2166136261
+				for i = 1, #bc do
+					h = bit32.bxor(h, bc:byte(i))
+					h = (h * 403 + (h % 256) * 16777216) % 4294967296
+				end
+				return ("%08x-%d"):format(h, #bc)
+			end
+		end
+		return nil
+	end
+
+	local function loadManifest()
+		manifestPath = baseFolder() .. "/_Manifest.json"
+		manifest = {}
+		manifestDirty = false
+		if env.isfile and env.readfile and env.isfile(manifestPath) then
+			local ok, data = pcall(function() return service.HttpService:JSONDecode(env.readfile(manifestPath)) end)
+			if ok and type(data) == "table" then manifest = data end
+		end
+	end
+
+	local function ensureManifest()
+		if not manifest or manifestPath ~= baseFolder() .. "/_Manifest.json" then loadManifest() end
+	end
+
+	local function saveManifest()
+		if not manifest or not manifestPath then return end
+		local ok, json = pcall(function() return service.HttpService:JSONEncode(manifest) end)
+		if ok then
+			ensureFolder(baseFolder())
+			pcall(env.writefile, manifestPath, json)
+			manifestDirty = false
+		end
+	end
+
+	local function saveManifestSoon()
+		if savePending then return end
+		savePending = true
+		task.delay(5, function()
+			savePending = false
+			if manifestDirty then saveManifest() end
+		end)
+	end
+
+	local function processItem(item, timeout)
+		local obj = item.Obj
+		local fileExists = env.isfile and env.isfile(item.File) or false
+		if not opt.Overwrite and fileExists then
+			setRow(item, "[SKIP]", YELLOW)
+			return "skip"
+		end
+
+		-- 1) Hash bytecode giong lan truoc -> khong can decompile lai
+		local hash = scriptHash(obj)
+		item.Hash = hash
+		if opt.SkipSame and hash and fileExists and manifest and manifest[item.File] == hash then
+			setRow(item, "[SAME]", CYAN)
+			return "same"
+		end
+
+		-- 2) Decompile
+		local t0 = os.clock()
+		local ok, src = decompileWithTimeout(obj, timeout)
+		if not ok or type(src) ~= "string" then
+			setRow(item, "[FAIL]", RED)
+			item.Err = tostring(src)
+			return "fail"
+		end
+
+		-- 3) Neu file cu co noi dung y het (executor khong co hash) -> khong ghi de
+		if opt.SkipSame and fileExists and env.readfile then
+			local rok, old = pcall(env.readfile, item.File)
+			if rok and type(old) == "string" then
+				local p = old:find("\n\n", 1, true)
+				if p and old:sub(p + 2) == src then
+					if hash and manifest then manifest[item.File] = hash manifestDirty = true end
+					setRow(item, "[SAME]", CYAN)
+					return "same"
+				end
+			end
+		end
+
+		local fullName = "?"
+		pcall(function() fullName = obj:GetFullName() end)
+		local header = table.concat({
+			"-- Dex++ Script Reader",
+			("-- Game: %s (PlaceId %s)"):format(gameBox.Text, tostring(game.PlaceId)),
+			"-- Path: " .. fullName,
+			"-- Class: " .. obj.ClassName,
+			("-- Decompiled: %s (%.2fs)"):format(os.date("%Y-%m-%d %H:%M:%S"), os.clock() - t0),
+			"",
+			"",
+		}, "\n")
+		ensureFolder(item.Dir)
+		local wok, werr = pcall(env.writefile, item.File, header .. src)
+		if not wok then
+			setRow(item, "[FAIL]", RED)
+			item.Err = tostring(werr)
+			return "fail"
+		end
+		if hash and manifest then manifest[item.File] = hash manifestDirty = true end
+		if fileExists then
+			setRow(item, "[UPD]", LIME)
+			return "upd"
+		end
+		setRow(item, "[OK]", GREEN)
+		return "ok"
+	end
+
+	------------------------------------------------------------------
+	-- Scan
+	------------------------------------------------------------------
+	local function scan()
+		if running then return end
+		if not env.writefile or not env.makefolder then
+			setStatus("Executor khong ho tro writefile/makefolder")
+			return false
+		end
+		if not env.isdecompile or not env.isdecompile() then
+			setStatus("Executor khong ho tro decompile")
+			return false
+		end
+		running = true
+		setStatus("Dang quet script...", 0)
+		loadManifest()
+		clearList()
+		table.clear(usedPaths)
+		table.clear(madeDirs)
+
+		local ignoreSet = {}
+		for w in ignoreBox.Text:gmatch("[^,]+") do ignoreSet[w:gsub("^%s+", ""):gsub("%s+$", ""):lower()] = true end
+
+		local set, found, skipped = {}, {}, 0
+		local counter = 0
+		local function add(obj)
+			if set[obj] then return end
+			if typeof(obj) ~= "Instance" or not SCRIPT_CLASSES[obj.ClassName] then return end
+			set[obj] = true
+			if not isViable(obj) then skipped += 1 return end
+			local parts = getParts(obj)
+			if parts[1] and ignoreSet[parts[1]:lower()] then return end
+			found[#found + 1] = obj
+		end
+		local function addAll(list)
+			for _, v in ipairs(list) do
+				add(v)
+				counter += 1
+				if counter % 4000 == 0 then task.wait() end
+			end
+		end
+
+		pcall(function() addAll(game:GetDescendants()) end)
+		if opt.Nil and env.getnilinstances then
+			pcall(function()
+				for _, v in ipairs(env.getnilinstances()) do
+					add(v)
+					pcall(function() addAll(v:GetDescendants()) end)
+				end
+			end)
+		end
+		if opt.Loaded and env.getloadedmodules then
+			pcall(function() addAll(env.getloadedmodules()) end)
+		end
+		if getscripts and opt.Nil then
+			pcall(function() addAll(getscripts()) end)
+		end
+
+		-- sap xep theo duong dan de de doc
+		local keyed = {}
+		for _, obj in ipairs(found) do
+			local ok, fn = pcall(function() return obj:GetFullName() end)
+			keyed[#keyed + 1] = {obj, ok and fn or obj.Name}
+		end
+		table.sort(keyed, function(a, b) return a[2]:lower() < b[2]:lower() end)
+
+		for i, k in ipairs(keyed) do
+			local item = makeItem(k[1])
+			items[#items + 1] = item
+			addRow(item)
+			if i % 150 == 0 then
+				setStatus(("Dang tao danh sach... %d/%d"):format(i, #keyed), i / #keyed)
+				task.wait()
+			end
+		end
+
+		running = false
+		setStatus(("Tim thay %d script (bo qua %d server script) | Folder: %s"):format(#items, skipped, baseFolder()), 1)
+		return true
+	end
+
+	------------------------------------------------------------------
+	-- Dump all
+	------------------------------------------------------------------
+	local function dumpAll()
+		if running then return end
+		if not scan() then return end
+		if #items == 0 then return end
+
+		running, stopFlag = true, false
+		local timeout = tonumber(timeoutBox.Text) or 15
+		local threads = math.clamp(math.floor(tonumber(threadsBox.Text) or 3), 1, 10)
+		local total = #items
+		local idx, active, finished = 0, threads, 0
+		local counts = {ok = 0, upd = 0, same = 0, fail = 0, skip = 0}
+		local t0 = os.clock()
+
+		ensureFolder(baseFolder())
+
+		local function finish()
+			running = false
+			saveManifest()
+			-- ghi file index
+			local lines = {("# Dex++ Script Reader | %s | PlaceId %s | %s"):format(gameBox.Text, tostring(game.PlaceId), os.date("%Y-%m-%d %H:%M:%S"))}
+			for _, it in ipairs(items) do
+				lines[#lines + 1] = ("%s\t%s\t%s%s"):format(it.State, it.Class, it.File, it.Err and ("\t" .. it.Err) or "")
+			end
+			pcall(env.writefile, baseFolder() .. "/_Index.txt", table.concat(lines, "\n"))
+			setStatus(("%s | New %d | Upd %d | Same %d | Fail %d | Skip %d | %.1fs | -> %s"):format(
+				stopFlag and "Da dung" or "Xong", counts.ok, counts.upd, counts.same, counts.fail, counts.skip, os.clock() - t0, baseFolder()), 1)
+		end
+
+		for _ = 1, threads do
+			task.spawn(function()
+				while not stopFlag do
+					idx += 1
+					local item = items[idx]
+					if not item then break end
+					local res = processItem(item, timeout)
+					counts[res] += 1
+					finished += 1
+					setStatus(("Decompile %d/%d | New %d | Upd %d | Same %d | Fail %d | %d luong"):format(
+						finished, total, counts.ok, counts.upd, counts.same, counts.fail, threads), finished / total)
+				end
+				active -= 1
+				if active == 0 then finish() end
+			end)
+		end
+	end
+
+	------------------------------------------------------------------
+	-- Auto decompile new scripts
+	------------------------------------------------------------------
+	local function setAuto(on)
+		opt.Auto = on
+		if autoConn then autoConn:Disconnect() autoConn = nil end
+		if not on then return end
+		autoConn = game.DescendantAdded:Connect(function(obj)
+			if not SCRIPT_CLASSES[obj.ClassName] then return end
+			task.delay(1.5, function()
+				if not opt.Auto or not obj.Parent or not isViable(obj) then return end
+				local ok, item = pcall(makeItem, obj)
+				if not ok then return end
+				items[#items + 1] = item
+				addRow(item)
+				ensureManifest()
+				local timeout = tonumber(timeoutBox.Text) or 15
+				processItem(item, timeout)
+				if manifestDirty then saveManifestSoon() end
+			end)
+		end)
+	end
+
+	------------------------------------------------------------------
+	-- UI
+	------------------------------------------------------------------
+	local function mkLabel(parent, text, pos, size)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Position = pos
+		l.Size = size
+		l.Text = text
+		l.Font = Enum.Font.SourceSans
+		l.TextSize = 14
+		l.TextColor3 = theme.Text
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.Parent = parent
+		return l
+	end
+
+	local function mkBox(parent, default, pos, size)
+		local b = Instance.new("TextBox")
+		b.BackgroundColor3 = theme.TextBox
+		b.BorderSizePixel = 0
+		b.Position = pos
+		b.Size = size
+		b.Text = default
+		b.ClearTextOnFocus = false
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 14
+		b.TextColor3 = theme.Text
+		b.PlaceholderColor3 = theme.PlaceholderText
+		b.TextXAlignment = Enum.TextXAlignment.Left
+		b.Parent = parent
+		local p = Instance.new("UIPadding")
+		p.PaddingLeft = UDim.new(0, 4)
+		p.Parent = b
+		return b
+	end
+
+	local function mkButton(parent, text, pos, size)
+		local b = Instance.new("TextButton")
+		b.BackgroundColor3 = theme.Button
+		b.BorderSizePixel = 0
+		b.Position = pos
+		b.Size = size
+		b.Text = text
+		b.Font = Enum.Font.SourceSans
+		b.TextSize = 14
+		b.TextColor3 = theme.Text
+		b.Parent = parent
+		return b
+	end
+
+	local function mkToggle(parent, text, key, pos, size, onChange)
+		local b = mkButton(parent, "", pos, size)
+		local function refresh() b.Text = (opt[key] and "[x] " or "[ ] ") .. text end
+		refresh()
+		b.MouseButton1Click:Connect(function()
+			opt[key] = not opt[key]
+			refresh()
+			if onChange then onChange(opt[key]) end
+		end)
+		return b
+	end
+
+	ScriptReader.Init = function()
+		window = Lib.Window.new()
+		window:SetTitle("Script Reader")
+		window:Resize(430, 500)
+		ScriptReader.Window = window
+		local c = window.GuiElems.Content
+
+		local L = UDim2.new(0, 70, 0, 20)
+		-- Row 1: root
+		mkLabel(c, " Root folder", UDim2.new(0, 0, 0, 2), L)
+		rootBox = mkBox(c, "Decompiled", UDim2.new(0, 72, 0, 2), UDim2.new(1, -76, 0, 20))
+		-- Row 2: game folder
+		mkLabel(c, " Game folder", UDim2.new(0, 0, 0, 25), L)
+		gameBox = mkBox(c, cleanGameName(game.Name), UDim2.new(0, 72, 0, 25), UDim2.new(1, -76, 0, 20))
+		gameBox:GetPropertyChangedSignal("Text"):Connect(function() gameNameEdited = true end)
+		-- Row 3: ignore
+		mkLabel(c, " Ignore", UDim2.new(0, 0, 0, 48), L)
+		ignoreBox = mkBox(c, "CoreGui,CorePackages", UDim2.new(0, 72, 0, 48), UDim2.new(1, -76, 0, 20))
+		-- Row 4: timeout / threads
+		mkLabel(c, " Timeout(s)", UDim2.new(0, 0, 0, 71), L)
+		timeoutBox = mkBox(c, "15", UDim2.new(0, 72, 0, 71), UDim2.new(0, 50, 0, 20))
+		mkLabel(c, " Threads", UDim2.new(0, 135, 0, 71), UDim2.new(0, 55, 0, 20))
+		threadsBox = mkBox(c, "3", UDim2.new(0, 192, 0, 71), UDim2.new(0, 50, 0, 20))
+		-- Row 5: toggles
+		mkToggle(c, "Nil instances", "Nil", UDim2.new(0, 2, 0, 94), UDim2.new(0.25, -3, 0, 20))
+		mkToggle(c, "Loaded modules", "Loaded", UDim2.new(0.25, 1, 0, 94), UDim2.new(0.25, -3, 0, 20))
+		mkToggle(c, "Overwrite", "Overwrite", UDim2.new(0.5, 1, 0, 94), UDim2.new(0.25, -3, 0, 20))
+		-- Row 5b
+		mkToggle(c, "Skip unchanged (hash)", "SkipSame", UDim2.new(0, 2, 0, 117), UDim2.new(0.5, -3, 0, 20))
+		mkToggle(c, "Auto decompile new", "Auto", UDim2.new(0.5, 1, 0, 117), UDim2.new(0.5, -3, 0, 20), setAuto)
+		-- Row 6: actions
+		local btnScan = mkButton(c, "Scan", UDim2.new(0, 2, 0, 140), UDim2.new(0.25, -3, 0, 22))
+		local btnDump = mkButton(c, "Decompile & Save All", UDim2.new(0.25, 1, 0, 140), UDim2.new(0.5, -3, 0, 22))
+		local btnStop = mkButton(c, "Stop", UDim2.new(0.75, 1, 0, 140), UDim2.new(0.25, -3, 0, 22))
+
+		-- Progress bar + status
+		local bar = Instance.new("Frame")
+		bar.BackgroundColor3 = theme.Outline1
+		bar.BorderSizePixel = 0
+		bar.Position = UDim2.new(0, 2, 0, 165)
+		bar.Size = UDim2.new(1, -4, 0, 6)
+		bar.Parent = c
+		progressFill = Instance.new("Frame")
+		progressFill.BackgroundColor3 = theme.ListSelection
+		progressFill.BorderSizePixel = 0
+		progressFill.Size = UDim2.new(0, 0, 1, 0)
+		progressFill.Parent = bar
+
+		statusLabel = Instance.new("TextLabel")
+		statusLabel.BackgroundTransparency = 1
+		statusLabel.Position = UDim2.new(0, 0, 0, 173)
+		statusLabel.Size = UDim2.new(1, 0, 0, 30)
+		statusLabel.Font = Enum.Font.SourceSans
+		statusLabel.TextSize = 14
+		statusLabel.TextColor3 = theme.Text
+		statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+		statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+		statusLabel.TextWrapped = true
+		statusLabel.Text = " San sang. Bam Scan de liet ke, hoac Decompile & Save All de luu."
+		statusLabel.Parent = c
+
+		-- Filter
+		filterBox = mkBox(c, "", UDim2.new(0, 2, 0, 205), UDim2.new(1, -4, 0, 20))
+		filterBox.PlaceholderText = "Loc theo ten / duong dan..."
+
+		-- List
+		listFrame = Instance.new("ScrollingFrame")
+		listFrame.BackgroundColor3 = theme.Main2
+		listFrame.BorderSizePixel = 0
+		listFrame.Position = UDim2.new(0, 0, 0, 228)
+		listFrame.Size = UDim2.new(1, 0, 1, -228)
+		listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+		listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+		listFrame.ScrollBarThickness = 8
+		listFrame.ScrollBarImageColor3 = Color3.fromRGB(90, 90, 90)
+		listFrame.Parent = c
+		local layout = Instance.new("UIListLayout")
+		layout.SortOrder = Enum.SortOrder.LayoutOrder
+		layout.Parent = listFrame
+
+		filterBox:GetPropertyChangedSignal("Text"):Connect(function()
+			local q = filterBox.Text:lower()
+			for _, item in ipairs(items) do
+				if item.Row then
+					item.Row.Visible = (q == "") or (item.Display:lower():find(q, 1, true) ~= nil)
+				end
+			end
+		end)
+
+		btnScan.MouseButton1Click:Connect(function() task.spawn(scan) end)
+		btnDump.MouseButton1Click:Connect(function() task.spawn(dumpAll) end)
+		btnStop.MouseButton1Click:Connect(function() stopFlag = true end)
+
+		-- Lay ten game that (async)
+		task.spawn(function()
+			local ok, info = pcall(function() return service.MarketplaceService:GetProductInfo(game.PlaceId) end)
+			if ok and info and info.Name and not gameNameEdited then
+				gameBox.Text = cleanGameName(info.Name)
+				gameNameEdited = false
+			end
+		end)
+	end
+
+	return ScriptReader
+end
+
+-- TODO: Remove when open source
+if gethsfuncs then
+	_G.moduleData = {InitDeps = initDeps, InitAfterMain = initAfterMain, Main = main}
+else
+	return {InitDeps = initDeps, InitAfterMain = initAfterMain, Main = main}
+end
+end,
 ["SettingsWindow"] = function()
 --[[
 	Save Instance App Module
@@ -14193,7 +15526,7 @@ end
 local isFsSupported = readfile and writefile and isfile and isfolder and listfiles and delfile and delfolder
 
 -- Main vars
-local Main, Explorer, Properties, ScriptViewer, Console, SaveInstance, ModelViewer, SettingsWindow--[[, SecretServicePanel]], DefaultSettings, Notebook, Serializer, Lib local ggv = getgenv or nil
+local Main, Explorer, Properties, ScriptViewer, Console, SaveInstance, ModelViewer, SettingsWindow, RemoteLog, ScriptReader--[[, SecretServicePanel]], DefaultSettings, Notebook, Serializer, Lib local ggv = getgenv or nil
 local API, RMD
 
 -- Default Settings
@@ -14332,7 +15665,7 @@ end
 Main = (function()
 	local Main = {}
 
-	Main.ModuleList = {"Explorer","Properties","ScriptViewer","Console","SaveInstance","ModelViewer","SettingsWindow"}
+	Main.ModuleList = {"Explorer","Properties","ScriptViewer","Console","SaveInstance","ModelViewer","SettingsWindow","RemoteLog","ScriptReader"}
 	Main.Elevated = false
 	Main.AllowDraggableOnMobile = true
 	Main.MissingEnv = {}
@@ -14504,1337 +15837,4 @@ Main = (function()
 				local hashs = Main.ModuleHashData
 				if not hashs then
 					local s,hashDataStr = pcall(oldgame.HttpGet, game, "https://api.github.com/repos/"..Main.GitRepoName.."/ModuleHashs.dat")
-					if not s then Main.Error("Failed to get module hashs") end
-
-					local s,hashData = pcall(service.HttpService.JSONDecode,service.HttpService,hashDataStr)
-					if not s then Main.Error("Failed to decode module hash JSON") end
-
-					hashs = hashData
-					Main.ModuleHashData = hashs
-				end
-
-				-- Check if local copy exists with matching hashs
-				local hashfunc = (syn and syn.crypt.hash) or function() return "" end
-				local filePath = "dex/ModuleCache/"..name..".lua"
-				local s,moduleStr = pcall(env.readfile,filePath)
-
-				if s and hashfunc(moduleStr) == hashs[name] then
-					control = loadstring(moduleStr)()
-				else
-					-- Download and cache
-					local s,moduleStr = pcall(oldgame.HttpGet, game, "https://api.github.com/repos/"..Main.GitRepoName.."/Modules/"..name..".lua")
-					if not s then Main.Error("Failed to get external module data of "..name) end
-
-					env.writefile(filePath,moduleStr)
-					control = loadstring(moduleStr)()
-				end
-			end
-
-			Main.AppControls[name] = control
-			control.InitDeps(Main.GetInitDeps())
-
-			local moduleData = control.Main()
-			Apps[name] = moduleData
-			return moduleData
-		else
-			local module = script:WaitForChild("Modules"):WaitForChild(name,2)
-			if not module then Main.Error("CANNOT FIND MODULE "..name) end
-
-			local control = require(module)
-			Main.AppControls[name] = control
-			control.InitDeps(Main.GetInitDeps())
-
-			local moduleData = control.Main()
-			Apps[name] = moduleData
-			return moduleData
-		end
-	end
-	
-	Main.LoadPluginFile = function(pluginDir)
-		if env.readfile then
-			if isfile(pluginDir) then
-				local preloadedPlugin = loadfile and loadfile(pluginDir) or loadstring(env.readfile(pluginDir))
-				local loadedPlugin = preloadedPlugin()
-				
-				local control = loadedPlugin
-				control.InitDeps(Main.GetInitDeps())
-
-				local moduleData = control.Main()
-				Apps[pluginDir] = moduleData
-				Main.AppControls[pluginDir] = control
-				
-				moduleData.PluginData = control.PluginData
-				
-				return moduleData
-			else
-				Main.Error("CANNOT FIND FILE MODULE "..pluginDir)
-			end
-		end
-	end
-
-	Main.LoadModules = function()
-		for i,v in pairs(Main.ModuleList) do
-			local s,e = pcall(Main.LoadModule,v)
-			if not s then
-				Main.Error("FAILED LOADING " .. v .. " CAUSE " .. e)
-			end
-		end
-
-		-- Init Major Apps and define them in modules
-		Explorer = Apps.Explorer
-		Properties = Apps.Properties
-		ScriptViewer = Apps.ScriptViewer
-		Console = Apps.Console
-		SaveInstance = Apps.SaveInstance
-		ModelViewer = Apps.ModelViewer
-		Notebook = Apps.Notebook
-		SettingsWindow = Apps.SettingsWindow
-		
-		
-		--SecretServicePanel = Apps.SecretServicePanel
-		local appTable = {
-			Explorer = Explorer,
-			Properties = Properties,
-			ScriptViewer = ScriptViewer,
-			Console = Console,
-			SaveInstance = SaveInstance,
-			ModelViewer = ModelViewer,
-			Notebook = Notebook,
-			SettingsWindow = SettingsWindow
-			--SecretServicePanel = SecretServicePanel,
-		}
-		
-		
-
-		Main.AppControls.Lib.InitAfterMain(appTable)
-		for i,v in pairs(Main.ModuleList) do
-			local control = Main.AppControls[v]
-			if control then
-				control.InitAfterMain(appTable)
-			end
-		end
-	end
-
-	Main.InitEnv = function()
-		setmetatable(env,{__newindex = function(self,name,func)
-			if not func then Main.MissingEnv[#Main.MissingEnv+1] = name return end
-			rawset(self,name,func)
-		end})
-
-		env.isonmobile = game:GetService("UserInputService").TouchEnabled
-		
-		env.loadstring = (pcall(loadstring,"local a = 1") and loadstring) or (game:GetService("RunService"):IsStudio() and script.Modules:FindFirstChild("Loadstring") and require(script.Modules:FindFirstChild("Loadstring")))
-
-		-- file
-		env.isfile = isfile
-		env.isfolder = isfolder
-		env.readfile = readfile
-		env.writefile = writefile
-		env.appendfile = appendfile
-		env.makefolder = makefolder
-		env.listfiles = listfiles
-		env.loadfile = loadfile
-		env.saveinstance = saveinstance or (function()
-			--warn("No built-in saveinstance exists, using SynSaveInstance and wrapper...")
-			if game:GetService("RunService"):IsStudio() then return function() error("Cannot run in Roblox Studio!") end end
-			local Params = {
-				RepoURL = "https://raw.githubusercontent.com/luau/SynSaveInstance/main/",
-				SSI = "saveinstance",
-			}
-			local synsaveinstance = loadstring(oldgame:HttpGet(Params.RepoURL .. Params.SSI .. ".luau", true), Params.SSI)()
-		
-			local function wrappedsaveinstance(obj, filepath, options)
-				options["FilePath"] = filepath
-				--options["ReadMe"] = false
-				options["Object"] = obj
-				return synsaveinstance(options)
-			end
-			
-			getgenv().saveinstance = wrappedsaveinstance
-			return wrappedsaveinstance
-		end)()
-		
-		env.parsefile = function(name)
-			return tostring(name):gsub("[*\\?:<>|]+", ""):sub(1, 175)
-		end
-
-		-- debug
-		env.getupvalues = debug.getupvalues or getupvalues or getupvals
-		env.getconstants = debug.getconstants or getconstants or getconsts
-		env.islclosure = islclosure or is_l_closure
-		env.checkcaller = checkcaller
-		env.getreg = getreg
-		env.getgc = getgc
-		
-		-- hooks
-		env.hookfunction = hookfunction
-		env.hookmetamethod = hookmetamethod
-
-		-- other
-		env.getscriptbytecode = getscriptbytecode
-		env.setfflag = setfflag
-		env.protectgui = protect_gui or (syn and syn.protect_gui)
-		env.gethui = gethui
-		env.setclipboard = setclipboard
-		env.getnilinstances = getnilinstances or get_nil_instances
-		env.getloadedmodules = getloadedmodules
-		
-		env.isViableDecompileScript = function(obj)
-			if obj:IsA("ModuleScript") then
-				return true
-			elseif obj:IsA("LocalScript") and (obj.RunContext == Enum.RunContext.Client or obj.RunContext == Enum.RunContext.Legacy) then
-				return true
-			elseif obj:IsA("Script") and obj.RunContext == Enum.RunContext.Client then
-				return true
-			end
-			return false
-		end
-		env.request = (syn and syn.request) or (http and http.request) or http_request or (fluxus and fluxus.request) or request
-		
-		env.isdecompile = function()
-			return typeof(decompile) == "function" or typeof(getscriptbytecode) == "function" or false
-		end
-		
-		env.isdecompilefallback = function()
-			return typeof(decompile) ~= "function" or typeof(getscriptbytecode) == "function" or false
-		end
-		
-		
-		-- DECOMPILERS
-		
-		local AdvancedDecompilerCache
-		pcall(function()
-			AdvancedDecompilerCache = loadstring(game:HttpGet("https://raw.githubusercontent.com/"..Main.GitName.."/Advanced-Decompiler-V3/refs/heads/main/init.lua"))()
-		end)
-		
-		local konstant_last_call = 0
-		
-		local function KonstantDec(...)
-			-- by lovrewe
-			--warn("No built-in decompiler exists, using Konstant decompiler...")
-			--assert(getscriptbytecode, "Exploit not supported.")
-			local API = "http://api.plusgiant5.com"
-
-			local request = env.request
-
-			local function call(konstantType, scriptPath)
-				local success, bytecode = pcall(env.getscriptbytecode, scriptPath)
-
-				if (not success) then
-					return `-- Failed to get script bytecode, error:\n\n--[[\n{bytecode}\n--]]`
-				end
-
-				local time_elapsed = os.clock() - konstant_last_call
-				if time_elapsed <= .5 then
-					task.wait(.5 - time_elapsed)
-				end
-
-				local httpResult = env.request({
-					Url = API .. konstantType,
-					Body = bytecode,
-					Method = "POST",
-					Headers = {
-						["Content-Type"] = "text/plain"
-					}
-				})
-
-				konstant_last_call = os.clock()
-
-				if (httpResult.StatusCode ~= 200) then
-					return `-- Error occurred while requesting Konstant API, error:\n\n--[[\n{httpResult.Body}\n--]]`
-				else
-					return httpResult.Body
-				end
-			end
-
-			local function konstantDecompile(scriptPath)
-				return call("/konstant/decompile", scriptPath)
-			end
-
-			return konstantDecompile(...)
-		end
-		local ADDec = AdvancedDecompilerCache or function() return "Failed to load Advanced Decompiler" end
-
-		local function ShinyDec(script_instance)
-			if typeof(crypt) ~= "table" then return "-- 'crypt' library is missing!" end
-			local success, result = pcall(function()
-				return game:HttpGet("http://127.0.0.1:"..tostring(Settings.Decompiler.ShinyDecompilerPort))
-			end)
-			if not success then return "-- Shiny decompiler is not active or port is wrong!" end
-
-			local bytecode = getscriptbytecode(script_instance)
-			local encoded = crypt.base64encode(bytecode)
-			return env.request(
-				{
-					Url = "http://127.0.0.1:"..tostring(Settings.Decompiler.ShinyDecompilerPort).."/luau/decompile",
-					Method = "POST",
-					Body = encoded
-				}
-			).Body
-		end
-		env.decompile = function(...)
-			if typeof(decompile) == "function" and Settings.Decompiler.PreferDecompilerFallback == false then
-				return decompile(...)
-			elseif typeof(getscriptbytecode) == "function" then
-				local fallbackMode = Settings.Decompiler.DecompilerFallback
-				
-				if fallbackMode == "Konstant" then
-					return KonstantDec(...)
-				elseif fallbackMode == "AdvancedDecompiler" then
-					return ADDec(...)
-				elseif  fallbackMode == "Shiny" then
-					return ShinyDec(...)
-				end
-			end
-		end
-		
-		--[[if Main.Elevated then
-			getgenv().decompile = env.decompile
-		end]]
-		
-
-		if identifyexecutor then
-			Main.Executor = identifyexecutor()
-		end
-
-		Main.GuiHolder = Main.Elevated and service.CoreGui or plr:FindFirstChildOfClass("PlayerGui")
-
-		setmetatable(env,nil)
-	end
-
-	Main.IncompatibleTest = function()
-		--[[local function incompatibleMessage(reason, tolerated)
-			local msg = Instance.new("ScreenGui")
-			msg.IgnoreGuiInset = true
-			local t = Instance.new("TextLabel",msg)
-			t.BackgroundColor3 = Color3.fromRGB(50,50,50)
-			t.Position = UDim2.new(0,0,0,0)
-			t.Size = UDim2.new(1,0,1,0)
-			t.TextColor3 = Color3.new(1,1,1)
-			t.TextWrapped = true
-			t.TextScaled = true
-			t.Text = "\n\n\n\n\n\n\n\nHello Skidsploit user,\nZinnia, Chillz and the Secret Service does not approve of Dex being used on your skidsploit.\nPlease consider getting something better.\n\nIncompatible Reason: "..reason.."\n\n\n\n\n\n\n\n"
-			
-			-- This sound wont work!!!
-			local sound = Instance.new("Sound",msg)
-			sound.SoundId = "rbxassetid://175964948"
-			sound.Volume = 1
-			sound.Looped = true
-			sound.Playing = true
-			
-			if not tolerated then
-				Lib.ShowGui(msg)
-				
-				if os and os.execute then pcall(os.execute,'explorer "https://weao.xyz"') end
-				if pcall(game.GetService, game,"MessageBusService") and game:GetService("MessageBusService").Publish then pcall(game:GetService("MessageBusService").Publish, game:GetService("MessageBusService"), game:GetService("MessageBusService"):GetMessageId("Linking", "openURLRequest"), {url = 'explorer "https://weao.xyz"'}) end
-			else
-				warn(msg)
-			end			
-		end
-		
-																																													local yummy, evilList = "\105\100\101\110\116\105\102\121\101\120\101\99\117\116\111\114", { "\120\101\110\111", "\115\111\108\97\114\97", "\119\97\118\101" }
-																																													if ggv and ggv()[yummy] then local wow = ggv()[yummy] if table.find(evilList, string.lower(wow)) then incompatibleMessage("\83\72\73\84\84\89\32\69\88\69\67\85\84\79\82") end end
-																																													
-		local t = {}
-		t[1] = t
-		local x = unpack(t) or incompatibleMessage("WRAPPER FAILED TO CYCLIC #1")
-		if x[1] ~= t then incompatibleMessage("WRAPPER FAILED TO CYCLIC #2") end
-		
-		if game ~= workspace.Parent then
-			incompatibleMessage("WRAPPER NO CACHE (game ≠ workspace.Parent)", true)
-			game = workspace.Parent
-		end
-		
-		if Main.Elevated and not loadstring("for i = 1,1 do continue end") then incompatibleMessage("CAN'T CONTINUE OR NO LOADSTRING")end
-		
-		local obj = newproxy(true)
-		local mt = getmetatable(obj)
-		mt.__index = function() incompatibleMessage("CAN'T NAMECALL (__index triggered instead of __namecall)") end
-		mt.__namecall = function() end
-		obj:No()
-		
-		local fEnv = setmetatable({zin = 5},{__index = getfenv()})
-		local caller = function(f) f() end
-		setfenv(caller,fEnv)
-		caller(function() if not getfenv(2).zin then incompatibleMessage("RERU WILL BE FILING A LAWSUIT AGAINST YOU SOON") end end)
-		
-		local second = false
-		coroutine.wrap(function() local start = tick() wait(5) if tick() - start < 0.1 or not second then incompatibleMessage("SKIDDED YIELDING") end end)()
-		second = true]]
-	end
-	
-	local function serialize(val)
-		if typeof(val) == "Color3" then
-			local serializedColor = {}
-			serializedColor.R = val.R
-			serializedColor.G = val.G
-			serializedColor.B = val.B
-			return serializedColor
-		else
-			return val
-		end
-	end
-	
-	local function deserialize(val)
-		if typeof(val) == "table" then
-			if val.R and val.G and val.B then
-				return Color3.new(val.R, val.G, val.B)
-			else
-				return val
-			end
-		else
-			return val
-		end
-	end
-	
-	Main.ExportSettings = function()
-		local rawData = Settings or DefaultSettings
-
-		local function recur(tbl)
-			local newTbl = {}
-			for i, v in pairs(tbl) do
-				if typeof(v) == "table" then
-					newTbl[i] = recur(v)
-				else
-					newTbl[i] = serialize(v)
-				end
-			end
-			return newTbl
-		end
-
-		-- serialize color3 sebelum encode
-		local serializedData = recur(rawData)
-
-		local s, json = pcall(service.HttpService.JSONEncode, service.HttpService, serializedData)
-		if s and json then
-			return json
-		end
-	end
-
-
-	--warn(Main.ExportSettings())
-
-	Main.LoadSettings = function()
-		local s, data = pcall(env.readfile or error, "DexPlusPlusSettings.json")
-		if s and data and data ~= "" then
-			
-			local s, decoded = pcall(service.HttpService.JSONDecode, service.HttpService, data)
-			if s and decoded then
-
-				local function recur(tbl)
-					local newTbl = {}
-					for i, v in pairs(tbl) do
-						if typeof(v) == "table" then
-							newTbl[i] = deserialize(recur(v))
-						else
-							newTbl[i] = deserialize(v)
-						end
-					end
-					return newTbl
-				end
-
-				local deserializedData = recur(decoded)
-				for k, v in pairs(deserializedData) do
-					Settings[k] = v
-				end
-			else
-				warn("failed to decode settings json")
-			end
-		else
-			Main.ResetSettings()
-		end
-	end
-
-	
-	
-
-	Main.ResetSettings = function()
-		local function recur(t,res)
-			for set,val in pairs(t) do
-				if type(val) == "table" and val._Recurse then
-					if type(res[set]) ~= "table" then
-						res[set] = {}
-					end
-					recur(val,res[set])
-				else
-					res[set] = val
-				end
-			end
-			return res
-		end
-		recur(DefaultSettings,Settings)
-	end
-
-	Main.FetchAPI = function(callbackiflong, callbackiftoolong, XD)
-		local downloaded = false
-		local api,rawAPI
-		if Main.Elevated then
-			if Main.LocalDepsUpToDate() then
-				local localAPI = Lib.ReadFile("dex/rbx_api.dat")
-				if localAPI then 
-					rawAPI = localAPI
-				else
-					Main.DepsVersionData[1] = ""
-				end
-			end
-			task.spawn(function()
-				task.wait(10)
-				if not downloaded and callbackiflong then callbackiflong() end
-
-				task.wait(20) -- 30
-				if not downloaded and callbackiftoolong then callbackiftoolong() end
-
-				task.wait(30) -- 60
-				if not downloaded and XD then XD() end
-			end)
-			-- lmfao async makes it work to load big file
-			rawAPI = rawAPI or game:HttpGet("http://setup.roblox.com/"..Main.RobloxVersion.."-API-Dump.json")
-		else
-			if script:FindFirstChild("API") then
-				rawAPI = require(script.API)
-			else
-				error("NO API EXISTS")
-			end
-		end
-		downloaded = true
-		
-		Main.RawAPI = rawAPI
-		api = service.HttpService:JSONDecode(rawAPI)
-
-		local classes,enums = {},{}
-		local categoryOrder,seenCategories = {},{}
-
-		local function insertAbove(t,item,aboveItem)
-			local findPos = table.find(t,item)
-			if not findPos then return end
-			table.remove(t,findPos)
-
-			local pos = table.find(t,aboveItem)
-			if not pos then return end
-			table.insert(t,pos,item)
-		end
-
-		for _,class in pairs(api.Classes) do
-			local newClass = {}
-			newClass.Name = class.Name
-			newClass.Superclass = class.Superclass
-			newClass.Properties = {}
-			newClass.Functions = {}
-			newClass.Events = {}
-			newClass.Callbacks = {}
-			newClass.Tags = {}
-
-			if class.Tags then for c,tag in pairs(class.Tags) do newClass.Tags[tag] = true end end
-			for __,member in pairs(class.Members) do
-				local newMember = {}
-				newMember.Name = member.Name
-				newMember.Class = class.Name
-				newMember.Security = member.Security
-				newMember.Tags ={}
-				if member.Tags then for c,tag in pairs(member.Tags) do newMember.Tags[tag] = true end end
-
-				local mType = member.MemberType
-				if mType == "Property" then
-					local propCategory = member.Category or "Other"
-					propCategory = propCategory:match("^%s*(.-)%s*$")
-					if not seenCategories[propCategory] then
-						categoryOrder[#categoryOrder+1] = propCategory
-						seenCategories[propCategory] = true
-					end
-					newMember.ValueType = member.ValueType
-					newMember.Category = propCategory
-					newMember.Serialization = member.Serialization
-					table.insert(newClass.Properties,newMember)
-				elseif mType == "Function" then
-					newMember.Parameters = {}
-					newMember.ReturnType = member.ReturnType.Name
-					for c,param in pairs(member.Parameters) do
-						table.insert(newMember.Parameters,{Name = param.Name, Type = param.Type.Name})
-					end
-					table.insert(newClass.Functions,newMember)
-				elseif mType == "Event" then
-					newMember.Parameters = {}
-					for c,param in pairs(member.Parameters) do
-						table.insert(newMember.Parameters,{Name = param.Name, Type = param.Type.Name})
-					end
-					table.insert(newClass.Events,newMember)
-				end
-			end
-
-			classes[class.Name] = newClass
-		end
-
-		for _,class in pairs(classes) do
-			class.Superclass = classes[class.Superclass]
-		end
-
-		for _,enum in pairs(api.Enums) do
-			local newEnum = {}
-			newEnum.Name = enum.Name
-			newEnum.Items = {}
-			newEnum.Tags = {}
-
-			if enum.Tags then for c,tag in pairs(enum.Tags) do newEnum.Tags[tag] = true end end
-			for __,item in pairs(enum.Items) do
-				local newItem = {}
-				newItem.Name = item.Name
-				newItem.Value = item.Value
-				table.insert(newEnum.Items,newItem)
-			end
-
-			enums[enum.Name] = newEnum
-		end
-
-		local function getMember(class,member)
-			if not classes[class] or not classes[class][member] then return end
-			local result = {}
-
-			local currentClass = classes[class]
-			while currentClass do
-				for _,entry in pairs(currentClass[member]) do
-					result[#result+1] = entry
-				end
-				currentClass = currentClass.Superclass
-			end
-
-			table.sort(result,function(a,b) return a.Name < b.Name end)
-			return result
-		end
-
-		insertAbove(categoryOrder,"Behavior","Tuning")
-		insertAbove(categoryOrder,"Appearance","Data")
-		insertAbove(categoryOrder,"Attachments","Axes")
-		insertAbove(categoryOrder,"Cylinder","Slider")
-		insertAbove(categoryOrder,"Localization","Jump Settings")
-		insertAbove(categoryOrder,"Surface","Motion")
-		insertAbove(categoryOrder,"Surface Inputs","Surface")
-		insertAbove(categoryOrder,"Part","Surface Inputs")
-		insertAbove(categoryOrder,"Assembly","Surface Inputs")
-		insertAbove(categoryOrder,"Character","Controls")
-		categoryOrder[#categoryOrder+1] = "Unscriptable"
-		categoryOrder[#categoryOrder+1] = "Attributes"
-
-		local categoryOrderMap = {}
-		for i = 1,#categoryOrder do
-			categoryOrderMap[categoryOrder[i]] = i
-		end
-
-		return {
-			Classes = classes,
-			Enums = enums,
-			CategoryOrder = categoryOrderMap,
-			GetMember = getMember
-		}
-	end
-
-	Main.FetchRMD = function()
-		local rawXML
-		if Main.Elevated then
-			if Main.LocalDepsUpToDate() then
-				local localRMD = Lib.ReadFile("dex/rbx_rmd.dat")
-				if localRMD then 
-					rawXML = localRMD
-				else
-					Main.DepsVersionData[1] = ""
-				end
-			end
-			rawXML = rawXML or game:HttpGet("https://raw.githubusercontent.com/CloneTrooper1019/Roblox-Client-Tracker/roblox/ReflectionMetadata.xml")
-		else
-			if script:FindFirstChild("RMD") then
-				rawXML = require(script.RMD)
-			else
-				error("NO RMD EXISTS")
-			end
-		end
-		Main.RawRMD = rawXML
-		local parsed = Lib.ParseXML(rawXML)
-		local classList = parsed.children[1].children[1].children
-		local enumList = parsed.children[1].children[2].children
-		local propertyOrders = {}
-
-		local classes,enums = {},{}
-		for _,class in pairs(classList) do
-			local className = ""
-			for _,child in pairs(class.children) do
-				if child.tag == "Properties" then
-					local data = {Properties = {}, Functions = {}}
-					local props = child.children
-					for _,prop in pairs(props) do
-						local name = prop.attrs.name
-						name = name:sub(1,1):upper()..name:sub(2)
-						data[name] = prop.children[1].text
-					end
-					className = data.Name
-					classes[className] = data
-				elseif child.attrs.class == "ReflectionMetadataProperties" then
-					local members = child.children
-					for _,member in pairs(members) do
-						if member.attrs.class == "ReflectionMetadataMember" then
-							local data = {}
-							if member.children[1].tag == "Properties" then
-								local props = member.children[1].children
-								for _,prop in pairs(props) do
-									if prop.attrs then
-										local name = prop.attrs.name
-										name = name:sub(1,1):upper()..name:sub(2)
-										data[name] = prop.children[1].text
-									end
-								end
-								if data.PropertyOrder then
-									local orders = propertyOrders[className]
-									if not orders then orders = {} propertyOrders[className] = orders end
-									orders[data.Name] = tonumber(data.PropertyOrder)
-								end
-								classes[className].Properties[data.Name] = data
-							end
-						end
-					end
-				elseif child.attrs.class == "ReflectionMetadataFunctions" then
-					local members = child.children
-					for _,member in pairs(members) do
-						if member.attrs.class == "ReflectionMetadataMember" then
-							local data = {}
-							if member.children[1].tag == "Properties" then
-								local props = member.children[1].children
-								for _,prop in pairs(props) do
-									if prop.attrs then
-										local name = prop.attrs.name
-										name = name:sub(1,1):upper()..name:sub(2)
-										data[name] = prop.children[1].text
-									end
-								end
-								classes[className].Functions[data.Name] = data
-							end
-						end
-					end
-				end
-			end
-		end
-
-		for _,enum in pairs(enumList) do
-			local enumName = ""
-			for _,child in pairs(enum.children) do
-				if child.tag == "Properties" then
-					local data = {Items = {}}
-					local props = child.children
-					for _,prop in pairs(props) do
-						local name = prop.attrs.name
-						name = name:sub(1,1):upper()..name:sub(2)
-						data[name] = prop.children[1].text
-					end
-					enumName = data.Name
-					enums[enumName] = data
-				elseif child.attrs.class == "ReflectionMetadataEnumItem" then
-					local data = {}
-					if child.children[1].tag == "Properties" then
-						local props = child.children[1].children
-						for _,prop in pairs(props) do
-							local name = prop.attrs.name
-							name = name:sub(1,1):upper()..name:sub(2)
-							data[name] = prop.children[1].text
-						end
-						enums[enumName].Items[data.Name] = data
-					end
-				end
-			end
-		end
-
-		return {Classes = classes, Enums = enums, PropertyOrders = propertyOrders}
-	end
-
-	Main.ShowGui = Main.SecureGui
-
-	Main.CreateIntro = function(initStatus) -- TODO: Must theme and show errors
-		local gui = create({
-			{1,"ScreenGui",{Name="Intro",}},
-			{2,"Frame",{Active=true,BackgroundColor3=Color3.new(0.20392157137394,0.20392157137394,0.20392157137394),BorderSizePixel=0,Name="Main",Parent={1},Position=UDim2.new(0.5,-175,0.5,-100),Size=UDim2.new(0,350,0,200),}},
-			{3,"Frame",{BackgroundColor3=Color3.new(0.17647059261799,0.17647059261799,0.17647059261799),BorderSizePixel=0,ClipsDescendants=true,Name="Holder",Parent={2},Size=UDim2.new(1,0,1,0),}},
-			{4,"UIGradient",{Parent={3},Rotation=30,Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1,0),NumberSequenceKeypoint.new(1,1,0),}),}},
-			{5,"TextLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=4,Name="Title",Parent={3},Position=UDim2.new(0,-190,0,15),Size=UDim2.new(0,100,0,50),Text="Dex++",TextColor3=Color3.new(1,1,1),TextSize=50,TextTransparency=1,}},
-			{6,"TextLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=3,Name="Desc",Parent={3},Position=UDim2.new(0,-230,0,60),Size=UDim2.new(0,180,0,25),Text="Ultimate Debugging Suite",TextColor3=Color3.new(1,1,1),TextSize=18,TextTransparency=1,}},
-			{7,"TextLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=3,Name="StatusText",Parent={3},Position=UDim2.new(0,20,0,110),Size=UDim2.new(0,180,0,25),Text="Fetching API",TextColor3=Color3.new(1,1,1),TextSize=14,TextTransparency=1,}},
-			{8,"Frame",{BackgroundColor3=Color3.new(0.20392157137394,0.20392157137394,0.20392157137394),BorderSizePixel=0,Name="ProgressBar",Parent={3},Position=UDim2.new(0,110,0,145),Size=UDim2.new(0,0,0,4),}},
-			{9,"Frame",{BackgroundColor3=Color3.new(0.2392156869173,0.56078433990479,0.86274510622025),BorderSizePixel=0,Name="Bar",Parent={8},Size=UDim2.new(0,0,1,0),}},
-			{10,"ImageLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Image="rbxassetid://2764171053",ImageColor3=Color3.new(0.17647059261799,0.17647059261799,0.17647059261799),Parent={8},ScaleType=1,Size=UDim2.new(1,0,1,0),SliceCenter=Rect.new(2,2,254,254),}},
-			{11,"TextLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=3,Name="Creator",Parent={2},Position=UDim2.new(1,-110,1,-20),Size=UDim2.new(0,105,0,20),Text="Developed by Chillz.",TextColor3=Color3.new(1,1,1),TextSize=14,TextXAlignment=1,}},
-			{12,"UIGradient",{Parent={11},Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1,0),NumberSequenceKeypoint.new(1,1,0),}),}},
-			{13,"TextLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=3,Name="Version",Parent={2},Position=UDim2.new(1,-110,1,-35),Size=UDim2.new(0,105,0,20),Text=Main.Version,TextColor3=Color3.new(1,1,1),TextSize=14,TextXAlignment=1,}},
-			{14,"UIGradient",{Parent={13},Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1,0),NumberSequenceKeypoint.new(1,1,0),}),}},
-			{15,"ImageLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,BorderSizePixel=0,Image="rbxassetid://1427967925",Name="Outlines",Parent={2},Position=UDim2.new(0,-5,0,-5),ScaleType=1,Size=UDim2.new(1,10,1,10),SliceCenter=Rect.new(6,6,25,25),TileSize=UDim2.new(0,20,0,20),}},
-			{16,"UIGradient",{Parent={15},Rotation=-30,Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1,0),NumberSequenceKeypoint.new(1,1,0),}),}},
-			{17,"UIGradient",{Parent={2},Rotation=-30,Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,1,0),NumberSequenceKeypoint.new(1,1,0),}),}},
-			{18,"UIDragDetector", {Parent={2}}}
-		})
-		Main.ShowGui(gui)
-		local backGradient = gui.Main.UIGradient
-		local outlinesGradient = gui.Main.Outlines.UIGradient
-		local holderGradient = gui.Main.Holder.UIGradient
-		local titleText = gui.Main.Holder.Title
-		local descText = gui.Main.Holder.Desc
-		local versionText = gui.Main.Version
-		local versionGradient = versionText.UIGradient
-		local creatorText = gui.Main.Creator
-		local creatorGradient = creatorText.UIGradient
-		local statusText = gui.Main.Holder.StatusText
-		local progressBar = gui.Main.Holder.ProgressBar
-		local tweenS = service.TweenService
-
-		local renderStepped = service.RunService.RenderStepped
-		local signalWait = renderStepped.wait
-		local fastwait = function(s)
-			if not s then return signalWait(renderStepped) end
-			local start = tick()
-			while tick() - start < s do signalWait(renderStepped) end
-		end
-
-		statusText.Text = initStatus
-
-		local function tweenNumber(n,ti,func)
-			local tweenVal = Instance.new("IntValue")
-			tweenVal.Value = 0
-			tweenVal.Changed:Connect(func)
-			local tween = tweenS:Create(tweenVal,ti,{Value = n})
-			tween:Play()
-			tween.Completed:Connect(function()
-				tweenVal:Destroy()
-			end)
-		end
-
-		local ti = TweenInfo.new(0.4,Enum.EasingStyle.Quad,Enum.EasingDirection.Out)
-		tweenNumber(100,ti,function(val)
-			val = val/200
-			local start = NumberSequenceKeypoint.new(0,0)
-			local a1 = NumberSequenceKeypoint.new(val,0)
-			local a2 = NumberSequenceKeypoint.new(math.min(0.5,val+math.min(0.05,val)),1)
-			if a1.Time == a2.Time then a2 = a1 end
-			local b1 = NumberSequenceKeypoint.new(1-val,0)
-			local b2 = NumberSequenceKeypoint.new(math.max(0.5,1-val-math.min(0.05,val)),1)
-			if b1.Time == b2.Time then b2 = b1 end
-			local goal = NumberSequenceKeypoint.new(1,0)
-			backGradient.Transparency = NumberSequence.new({start,a1,a2,b2,b1,goal})
-			outlinesGradient.Transparency = NumberSequence.new({start,a1,a2,b2,b1,goal})
-		end)
-
-		fastwait(0.4)
-
-		tweenNumber(100,ti,function(val)
-			val = val/166.66
-			local start = NumberSequenceKeypoint.new(0,0)
-			local a1 = NumberSequenceKeypoint.new(val,0)
-			local a2 = NumberSequenceKeypoint.new(val+0.01,1)
-			local goal = NumberSequenceKeypoint.new(1,1)
-			holderGradient.Transparency = NumberSequence.new({start,a1,a2,goal})
-		end)
-
-		tweenS:Create(titleText,ti,{Position = UDim2.new(0,60,0,15), TextTransparency = 0}):Play()
-		tweenS:Create(descText,ti,{Position = UDim2.new(0,20,0,60), TextTransparency = 0}):Play()
-
-		local function rightTextTransparency(obj)
-			tweenNumber(100,ti,function(val)
-				val = val/100
-				local a1 = NumberSequenceKeypoint.new(1-val,0)
-				local a2 = NumberSequenceKeypoint.new(math.max(0,1-val-0.01),1)
-				if a1.Time == a2.Time then a2 = a1 end
-				local start = NumberSequenceKeypoint.new(0,a1 == a2 and 0 or 1)
-				local goal = NumberSequenceKeypoint.new(1,0)
-				obj.Transparency = NumberSequence.new({start,a2,a1,goal})
-			end)
-		end
-		rightTextTransparency(versionGradient)
-		rightTextTransparency(creatorGradient)
-
-		fastwait(0.9)
-
-		local progressTI = TweenInfo.new(0.25,Enum.EasingStyle.Quad,Enum.EasingDirection.Out)
-
-		tweenS:Create(statusText,progressTI,{Position = UDim2.new(0,20,0,120), TextTransparency = 0}):Play()
-		tweenS:Create(progressBar,progressTI,{Position = UDim2.new(0,60,0,145), Size = UDim2.new(0,100,0,4)}):Play()
-
-		fastwait(0.25)
-
-		local function setProgress(text,n)
-			statusText.Text = text
-			tweenS:Create(progressBar.Bar,progressTI,{Size = UDim2.new(n,0,1,0)}):Play()
-		end
-
-		local function close()
-			tweenS:Create(titleText,progressTI,{TextTransparency = 1}):Play()
-			tweenS:Create(descText,progressTI,{TextTransparency = 1}):Play()
-			tweenS:Create(versionText,progressTI,{TextTransparency = 1}):Play()
-			tweenS:Create(creatorText,progressTI,{TextTransparency = 1}):Play()
-			tweenS:Create(statusText,progressTI,{TextTransparency = 1}):Play()
-			tweenS:Create(progressBar,progressTI,{BackgroundTransparency = 1}):Play()
-			tweenS:Create(progressBar.Bar,progressTI,{BackgroundTransparency = 1}):Play()
-			tweenS:Create(progressBar.ImageLabel,progressTI,{ImageTransparency = 1}):Play()
-
-			tweenNumber(100,TweenInfo.new(0.4,Enum.EasingStyle.Back,Enum.EasingDirection.In),function(val)
-				val = val/250
-				local start = NumberSequenceKeypoint.new(0,0)
-				local a1 = NumberSequenceKeypoint.new(0.6+val,0)
-				local a2 = NumberSequenceKeypoint.new(math.min(1,0.601+val),1)
-				if a1.Time == a2.Time then a2 = a1 end
-				local goal = NumberSequenceKeypoint.new(1,a1 == a2 and 0 or 1)
-				holderGradient.Transparency = NumberSequence.new({start,a1,a2,goal})
-			end)
-
-			fastwait(0.5)
-			gui.Main.BackgroundTransparency = 1
-			outlinesGradient.Rotation = 30
-
-			tweenNumber(100,ti,function(val)
-				val = val/100
-				local start = NumberSequenceKeypoint.new(0,1)
-				local a1 = NumberSequenceKeypoint.new(val,1)
-				local a2 = NumberSequenceKeypoint.new(math.min(1,val+math.min(0.05,val)),0)
-				if a1.Time == a2.Time then a2 = a1 end
-				local goal = NumberSequenceKeypoint.new(1,a1 == a2 and 1 or 0)
-				outlinesGradient.Transparency = NumberSequence.new({start,a1,a2,goal})
-				holderGradient.Transparency = NumberSequence.new({start,a1,a2,goal})
-			end)
-
-			fastwait(0.45)
-			gui:Destroy()
-		end
-
-		return {SetProgress = setProgress, Close = close, Object = gui}
-	end
-
-	Main.CreateApp = function(data)
-		if Main.MenuApps[data.Name] then return end -- TODO: Handle conflict
-		local control = {}
-
-		local app = Main.AppTemplate:Clone()
-
-		local iconIndex = data.Icon
-		if data.IconMap and iconIndex then
-			if type(iconIndex) == "number" then
-				data.IconMap:Display(app.Main.Icon,iconIndex)
-			elseif type(iconIndex) == "string" then
-				data.IconMap:DisplayByKey(app.Main.Icon,iconIndex)
-			end
-		elseif type(iconIndex) == "string" then
-			app.Main.Icon.Image = iconIndex
-		else
-			app.Main.Icon.Image = ""
-		end
-
-		local function updateState()
-			app.Main.BackgroundTransparency = data.Open and 0 or (Lib.CheckMouseInGui(app.Main) and 0 or 1)
-			app.Main.Highlight.Visible = data.Open
-		end
-
-		local function enable(silent)
-			if data.Open then return end
-			data.Open = true
-			updateState()
-			if not silent then
-				if data.Window then data.Window:Show() end
-				if data.OnClick then data.OnClick(data.Open) end
-			end
-		end
-
-		local function disable(silent)
-			if not data.Open then return end
-			data.Open = false
-			updateState()
-			if not silent then
-				if data.Window then data.Window:Hide() end
-				if data.OnClick then data.OnClick(data.Open) end
-			end
-		end
-
-		updateState()
-
-		local ySize = service.TextService:GetTextSize(data.Name,14,Enum.Font.SourceSans,Vector2.new(62,999999)).Y
-		app.Main.Size = UDim2.new(1,0,0,math.clamp(46+ySize,60,74))
-		app.Main.AppName.Text = data.Name
-
-		app.Main.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-				app.Main.BackgroundTransparency = 0
-				app.Main.BackgroundColor3 = Settings.Theme.ButtonHover
-			end
-		end)
-		
-
-		app.Main.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-				app.Main.BackgroundTransparency = data.Open and 0 or 1
-				app.Main.BackgroundColor3 = Settings.Theme.Button
-			end
-		end)
-
-		app.Main.MouseButton1Click:Connect(function()
-			if data.Open then disable() else enable() end
-		end)
-
-		local window = data.Window
-		if window then
-			window.OnActivate:Connect(function() enable(true) end)
-			window.OnDeactivate:Connect(function() disable(true) end)
-		end
-
-		app.Visible = true
-		app.Parent = Main.AppsContainer
-		Main.AppsFrame.CanvasSize = UDim2.new(0,0,0,Main.AppsContainerGrid.AbsoluteCellCount.Y*82 + 8)
-
-		control.Enable = enable
-		control.Disable = disable
-		Main.MenuApps[data.Name] = control
-		return control
-	end
-
-	Main.SetMainGuiOpen = function(val)
-		Main.MainGuiOpen = val
-
-		Main.MainGui.OpenButton.Text = val and "Close" or "Dex++"
-		if val then Main.MainGui.OpenButton.MainFrame.Visible = true end
-		Main.MainGui.OpenButton.MainFrame:TweenSize(val and UDim2.new(0,224,0,200) or UDim2.new(0,0,0,0),Enum.EasingDirection.Out,Enum.EasingStyle.Quad,0.2,true)
-		--Main.MainGui.OpenButton.BackgroundTransparency = val and 0 or (Lib.CheckMouseInGui(Main.MainGui.OpenButton) and 0 or 0.2)
-		service.TweenService:Create(Main.MainGui.OpenButton,TweenInfo.new(0.2,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{BackgroundTransparency = val and 0 or (Lib.CheckMouseInGui(Main.MainGui.OpenButton) and 0 or 0.2)}):Play()
-
-		if Main.MainGuiMouseEvent then Main.MainGuiMouseEvent:Disconnect() end
-
-		if not val then
-			local startTime = tick()
-			Main.MainGuiCloseTime = startTime
-			coroutine.wrap(function()
-				Lib.FastWait(0.2)
-				if not Main.MainGuiOpen and startTime == Main.MainGuiCloseTime then Main.MainGui.OpenButton.MainFrame.Visible = false end
-			end)()
-		else
-			Main.MainGuiMouseEvent = service.UserInputService.InputBegan:Connect(function(input)
-				if (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) and not Lib.CheckMouseInGui(Main.MainGui.OpenButton) and not Lib.CheckMouseInGui(Main.MainGui.OpenButton.MainFrame) then
-
-					Main.SetMainGuiOpen(false)
-				end
-			end)
-		end
-	end
-
-	Main.CreateMainGui = function()
-		local gui = create({
-			{1,"ScreenGui",{IgnoreGuiInset=true,Name="MainMenu",}},
-			{2,"TextButton",{AnchorPoint=Vector2.new(0.5,0),AutoButtonColor=false,BackgroundColor3=Color3.new(0.17647059261799,0.17647059261799,0.17647059261799),BorderSizePixel=0,Font=4,Name="OpenButton",Parent={1},Position=UDim2.new(0.5,0,0,2),Size=UDim2.new(0,55,0,32),Text="Dex++",TextColor3=Color3.new(1,1,1),TextSize=16,TextTransparency=0.20000000298023,}},
-			{3,"UICorner",{CornerRadius=UDim.new(0,4),Parent={2},}},
-			{4,"Frame",{AnchorPoint=Vector2.new(0.5,0),BackgroundColor3=Color3.new(0.17647059261799,0.17647059261799,0.17647059261799),ClipsDescendants=true,Name="MainFrame",Parent={2},Position=UDim2.new(0.5,0,1,-4),Size=UDim2.new(0,224,0,200),}},
-			{5,"UICorner",{CornerRadius=UDim.new(0,4),Parent={4},}},
-			{6,"Frame",{BackgroundColor3=Color3.new(0.20392157137394,0.20392157137394,0.20392157137394),Name="BottomFrame",Parent={4},Position=UDim2.new(0,0,1,-24),Size=UDim2.new(1,0,0,24),}},
-			{7,"UICorner",{CornerRadius=UDim.new(0,4),Parent={6},}},
-			{8,"Frame",{BackgroundColor3=Color3.new(0.20392157137394,0.20392157137394,0.20392157137394),BorderSizePixel=0,Name="CoverFrame",Parent={6},Size=UDim2.new(1,0,0,4),}},
-			{9,"Frame",{BackgroundColor3=Color3.new(0.1294117718935,0.1294117718935,0.1294117718935),BorderSizePixel=0,Name="Line",Parent={8},Position=UDim2.new(0,0,0,-1),Size=UDim2.new(1,0,0,1),}},
-			{10,"TextButton",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=3,Name="Settings",Parent={6},Position=UDim2.new(1,-48,0,0),Size=UDim2.new(0,24,1,0),Text="",TextColor3=Color3.new(1,1,1),TextSize=14,}},
-			{11,"ImageLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Image="rbxassetid://6578871732",ImageTransparency=0.20000000298023,Name="Icon",Parent={10},Position=UDim2.new(0,4,0,4),Size=UDim2.new(0,16,0,16),}},
-			{12,"TextButton",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Font=3,Name="Information",Parent={6},Position=UDim2.new(1,-24,0,0),Size=UDim2.new(0,24,1,0),Text="",TextColor3=Color3.new(1,1,1),TextSize=14,}},
-			{13,"ImageLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Image="rbxassetid://6578933307",ImageTransparency=0.20000000298023,Name="Icon",Parent={12},Position=UDim2.new(0,4,0,4),Size=UDim2.new(0,16,0,16),}},
-			{14,"ScrollingFrame",{Active=true,AnchorPoint=Vector2.new(0.5,0),BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,BorderColor3=Color3.new(0.1294117718935,0.1294117718935,0.1294117718935),BorderSizePixel=0,Name="AppsFrame",Parent={4},Position=UDim2.new(0.5,0,0,0),ScrollBarImageColor3=Color3.new(0,0,0),ScrollBarThickness=4,Size=UDim2.new(0,222,1,-25),}},
-			{15,"Frame",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Name="Container",Parent={14},Position=UDim2.new(0,7,0,8),Size=UDim2.new(1,-14,0,2),}},
-			{16,"UIGridLayout",{CellSize=UDim2.new(0,66,0,74),Parent={15},SortOrder=2,}},
-			{17,"Frame",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Name="App",Parent={1},Size=UDim2.new(0,100,0,100),Visible=false,}},
-			{18,"TextButton",{AutoButtonColor=false,BackgroundColor3=Color3.new(0.2352941185236,0.2352941185236,0.2352941185236),BorderSizePixel=0,Font=3,Name="Main",Parent={17},Size=UDim2.new(1,0,0,60),Text="",TextColor3=Color3.new(0,0,0),TextSize=14,}},
-			{19,"ImageLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,Image="rbxassetid://129589545519436",ImageRectSize=Vector2.new(32,32),Name="Icon",Parent={18},Position=UDim2.new(0.5,-16,0,4),ScaleType=4,Size=UDim2.new(0,32,0,32),}},
-			{20,"TextLabel",{BackgroundColor3=Color3.new(1,1,1),BackgroundTransparency=1,BorderSizePixel=0,Font=3,Name="AppName",Parent={18},Position=UDim2.new(0,2,0,38),Size=UDim2.new(1,-4,1,-40),Text="Explorer",TextColor3=Color3.new(1,1,1),TextSize=14,TextTransparency=0.10000000149012,TextTruncate=1,TextWrapped=true,TextYAlignment=0,}},
-			{21,"Frame",{BackgroundColor3=Color3.new(0,0.66666668653488,1),BorderSizePixel=0,Name="Highlight",Parent={18},Position=UDim2.new(0,0,1,-2),Size=UDim2.new(1,0,0,2),}},
-		})
-		Main.MainGui = gui
-		Main.AppsFrame = gui.OpenButton.MainFrame.AppsFrame
-		Main.AppsContainer = Main.AppsFrame.Container
-		Main.AppsContainerGrid = Main.AppsContainer.UIGridLayout
-		Main.AppTemplate = gui.App
-		Main.MainGuiOpen = false
-
-		local openButton = gui.OpenButton
-		openButton.BackgroundTransparency = 0.2
-		openButton.MainFrame.Size = UDim2.new(0,0,0,0)
-		openButton.MainFrame.Visible = false
-		openButton.MouseButton1Click:Connect(function()
-			Main.SetMainGuiOpen(not Main.MainGuiOpen)
-		end)
-
-		openButton.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-				service.TweenService:Create(Main.MainGui.OpenButton,TweenInfo.new(0,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{BackgroundTransparency = 0}):Play()
-			end
-		end)
-
-		openButton.InputEnded:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-				service.TweenService:Create(Main.MainGui.OpenButton,TweenInfo.new(0,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{BackgroundTransparency = Main.MainGuiOpen and 0 or 0.2}):Play()
-			end
-		end)
-		
-		local infoDexIntro, isInfoCD
-		
-		--openButton.MainFrame.BottomFrame.Settings.Visible = false
-		
-		openButton.MainFrame.BottomFrame.Settings.MouseButton1Click:Connect(function()
-			if not SettingsWindow.Window.Closed then
-				SettingsWindow.Window:Hide()
-			else
-				SettingsWindow.Window:Show()
-			end		
-		end)
-		
-		openButton.MainFrame.BottomFrame.Information.MouseButton1Click:Connect(function()
-			local duration = 1
-			local Infos = {
-				"Contributors >>",
-				"Toon (IY Dex and PRs)",
-				"Moon (Dex)",
-				"Cazan (3D Preview)",
-			}
-			
-			if isInfoCD then return end
-			isInfoCD = true
-			if not infoDexIntro then
-				infoDexIntro = Main.CreateIntro("Running")
-				--Main.AppControls ~= {}
-				coroutine.wrap(function()
-					while infoDexIntro and openButton.Parent ~= nil do
-						for i,text in Infos do
-							if not infoDexIntro or openButton.Parent == nil then break end
-							infoDexIntro.SetProgress(text,(1 / #Infos) * i)
-							task.wait(duration)
-						end
-					end
-				end)()
-				
-				Lib.FastWait(1.5)
-				isInfoCD = false
-			else
-				coroutine.wrap(function()
-					infoDexIntro.Close()
-					infoDexIntro = nil
-					
-					Lib.FastWait(1.5)
-					isInfoCD = false
-				end)()
-			end
-		end)
-
-		-- Create Main Apps
-		Main.CreateApp({Name = "Explorer", IconMap = Main.LargeIcons, Icon = "Explorer", Open = true, Window = Explorer.Window})
-
-		Main.CreateApp({Name = "Properties", IconMap = Main.LargeIcons, Icon = "Properties", Open = true, Window = Properties.Window})
-
-		local cptsOnMouseClick = nil
-		Main.CreateApp({Name = "Click part to select", IconMap = Explorer.ClassIcons, Icon = "SelectionBox", OnClick = function(callback)
-			if callback then
-				local mouse = Main.Mouse
-				cptsOnMouseClick = mouse.Button1Down:Connect(function()
-					pcall(function()
-						local object = mouse.Target
-						if nodes[object] then
-							selection:Set(nodes[object])
-							Explorer.ViewNode(nodes[object])
-						end
-					end)
-				end)
-			else if cptsOnMouseClick ~= nil then cptsOnMouseClick:Disconnect() cptsOnMouseClick = nil end end
-		end})
-
-		Main.CreateApp({Name = "Notepad", IconMap = Main.LargeIcons, Icon = "Script_Viewer", Window = ScriptViewer.Window})
-		
-		Main.CreateApp({Name = "Console", IconMap = Main.LargeIcons, Icon = "Executor", Window = Console.Window})
-		
-		Main.CreateApp({Name = "Save Instance", IconMap = Main.LargeIcons, Icon = "Book", Window = SaveInstance.Window})
-		
-		Main.CreateApp({Name = "3D Viewer", IconMap = Main.LargeIcons, Icon = "Object", Window = ModelViewer.Window})
-
-		--Main.CreateApp({Name = "Secret Service Panel", IconMap = Main.LargeIcons, Icon = "Output", Window = SecretServicePanel.Window})
-		
-		for _, loadedplugin in pairs(Main.Plugins) do
-			Main.CreateApp({Name = loadedplugin.PluginData.FriendlyName, IconMap = Explorer.ClassIcons, Icon = "Attachment", Window = loadedplugin.Window})
-		end
-		
-		Lib.ShowGui(gui)
-	end
-
-	Main.SetupFilesystem = function()
-		if not env.writefile or not env.makefolder then return end
-
-		local writefile,makefolder = env.writefile,env.makefolder
-
-		makefolder("dex")
-		makefolder("dex/assets")
-		makefolder("dex/saved")
-		makefolder("dex/plugins")
-		makefolder("dex/ModuleCache")
-	end
-
-	Main.SaveCurrentSettings = function()
-		if writefile then
-			writefile("DexPlusPlusSettings.json", Main.ExportSettings())
-		end
-	end
-
-	Main.LocalDepsUpToDate = function()
-		return Main.DepsVersionData and Main.ClientVersion == Main.DepsVersionData[1]
-	end
-
-	Main.Init = function()
-		Main.Elevated = pcall(function() local a = game:GetService("CoreGui"):GetFullName() end)
-		
-		-- saves new settings if does not exist
-		if isfile and not isfile("DexPlusPlusSettings.json") then
-			Main.SaveCurrentSettings()
-		end
-		
-		Main.InitEnv()
-		Main.LoadSettings() -- loads the settings before init
-		
-		Main.SetupFilesystem()
-
-		-- Load Lib
-		local intro = Main.CreateIntro("Initializing Library")
-		Lib = Main.LoadModule("Lib")
-		Lib.FastWait()
-
-		-- Init other stuff
-		Main.IncompatibleTest()
-
-		-- Init icons
-		Main.MiscIcons = Lib.IconMap.new("rbxassetid://6511490623",256,256,16,16)
-		Main.MiscIcons:SetDict({
-			Reference = 0,             Cut = 1,                         Cut_Disabled = 2,      Copy = 3,               Copy_Disabled = 4,    Paste = 5,                Paste_Disabled = 6,
-			Delete = 7,                Delete_Disabled = 8,             Group = 9,             Group_Disabled = 10,    Ungroup = 11,         Ungroup_Disabled = 12,    TeleportTo = 13,
-			Rename = 14,               JumpToParent = 15,               ExploreData = 16,      Save = 17,              CallFunction = 18,    CallRemote = 19,          Undo = 20,
-			Undo_Disabled = 21,        Redo = 22,                       Redo_Disabled = 23,    Expand_Over = 24,       Expand = 25,          Collapse_Over = 26,       Collapse = 27,
-			SelectChildren = 28,       SelectChildren_Disabled = 29,    InsertObject = 30,     ViewScript = 31,        AddStar = 32,         RemoveStar = 33,          Script_Disabled = 34,
-			LocalScript_Disabled = 35, Play = 36,                       Pause = 37,            Rename_Disabled = 38,   Empty = 1000
-		})
-		Main.LargeIcons = Lib.IconMap.new("rbxassetid://129589545519436",256,256,32,32)
-		Main.LargeIcons:SetDict({
-			Explorer = 0, Properties = 1, Script_Viewer = 2, Watcher = 3, Output = 4, ScriptEdit = 5, Book = 6, Executor = 7, Object = 8, Honey = 9
-		})
-		
-		--[[ Loading bypasses
-		intro.SetProgress("Loading Adonis Bypass",0.1)
-		pcall(Main.LoadAdonisBypass)
-		
-		intro.SetProgress("Loading GC Bypass",0.2)
-		pcall(Main.LoadGCBypass)]]
-
-		-- Fetch version if needed
-		intro.SetProgress("Fetching Roblox Version",0.3)
-		if Main.Elevated then
-			local fileVer = Lib.ReadFile("dex/deps_version.dat")
-			Main.ClientVersion = Version()
-			if fileVer then
-				Main.DepsVersionData = string.split(fileVer,"\n")
-				if Main.LocalDepsUpToDate() then
-					Main.RobloxVersion = Main.DepsVersionData[2]
-				end
-			end
-			
-			Main.RobloxVersion = Main.RobloxVersion or oldgame:HttpGet("https://clientsettings.roblox.com/v2/client-version/WindowsStudio64/channel/LIVE"):match("(version%-[%w]+)")
-		end
-
-		-- Fetch external deps
-		intro.SetProgress("Fetching API",0.35)
-		API = Main.FetchAPI(
-			function()
-				intro.SetProgress("Fetching API, Please Wait.",0.4)
-			end,
-			function()
-				intro.SetProgress("Fetching API, Please Wait Due To Huge API File To Download.",0.45)
-			end,
-			function()
-				intro.SetProgress("Fetching API, LOL STILL DOWNlOADING? bad wifi xD",0.475)
-			end
-		)
-		Lib.FastWait()
-		intro.SetProgress("Fetching RMD",0.5)
-		RMD = Main.FetchRMD()
-		Lib.FastWait()
-
-		-- Save external deps locally if needed
-		if Main.Elevated and env.writefile and not Main.LocalDepsUpToDate() then
-			env.writefile("dex/deps_version.dat",Main.ClientVersion.."\n"..Main.RobloxVersion)
-			env.writefile("dex/rbx_api.dat",Main.RawAPI)
-			env.writefile("dex/rbx_rmd.dat",Main.RawRMD)
-		end
-
-		-- Load other modules
-		intro.SetProgress("Loading Modules",0.75)
-		Main.AppControls.Lib.InitDeps(Main.GetInitDeps()) -- Missing deps now available
-		Main.LoadModules()
-		Lib.FastWait()
-
-		-- Init other modules
-		intro.SetProgress("Initializing Modules",0.8)
-		Explorer.Init()
-		Properties.Init()
-		ScriptViewer.Init()
-		Console.Init()
-		SaveInstance.Init()
-		ModelViewer.Init()
-		SettingsWindow.Init()
-		--SecretServicePanel.Init()
-		
-		
-		if env.readfile and listfiles then
-			if #listfiles("dex/plugins") > 0 then
-				intro.SetProgress("Loading Plugin Files",0.8)
-				for _, pluginDir in pairs(listfiles("dex/plugins")) do
-					local moduleData = Main.LoadPluginFile(pluginDir)
-					moduleData.PluginData = moduleData.PluginData or {}
-
-					moduleData.Init()
-
-					local pluginFriendlyName = moduleData.PluginData.FriendlyName or moduleData.Window.GuiElems.Title.Text or "Unnamed Plugin"
-					local pluginName = moduleData.PluginData.Name or moduleData.Window.GuiElems.Title.Text:gsub(" ", "") or "unnamedPlugin"
-
-					intro.SetProgress("Initializing Plugin: ".. pluginFriendlyName,0.9)
-
-					moduleData.PluginData.Name = pluginName
-					moduleData.PluginData.FriendlyName = pluginFriendlyName
-
-					table.insert(Main.Plugins, moduleData)
-				end
-			end	
-		end
-		
-		
-		Lib.FastWait()
-
-		-- Done
-		intro.SetProgress("Complete",1)
-		coroutine.wrap(function()
-			Lib.FastWait(1.25)
-			intro.Close()
-		end)()
-
-		-- Init window system, create main menu, show explorer and properties
-		Lib.Window.Init()
-		Main.CreateMainGui()
-		Explorer.Window:Show({Align = "right", Pos = 1, Size = 0.5, Silent = true})
-		Properties.Window:Show({Align = "right", Pos = 2, Size = 0.5, Silent = true})
-		
-		Lib.DeferFunc(function() Lib.Window.ToggleSide("right") end)
-	end
-	
-	Main.Uninit = function()
-		Main.MenuApps = {}
-		Main.AppControls = {}
-		Main.Plugins = {}
-		for _, gui in pairs(Main.GetSecureContainer():GetChildren()) do
-			if string.sub(gui.Name,1,5) == "_DPP_" then -- DPP stands for DexPlusPlus
-				gui:Destroy()
-			end
-		end
-	end
-
-	Main.Reinit = function()
-		Main.Uninit()
-		task.wait()
-		Main.Init()
-	end
-
-	return Main
-end)()
-
--- Start
-Main.Init()
-
---for i,v in pairs(Main.MissingEnv) do print(i,v) end
+					if not s then Main.Error("Failed to get module h
